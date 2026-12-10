@@ -1,0 +1,171 @@
+# Mac Pro 5,1 local LLM — plan
+
+Status: agreed 2026-12-09. Host is installed and reachable (2026-12-10); Phase 0 is next.
+
+## Goal
+
+Run a homelab coding agent on the Mac Pro and build the software to make it as fast as this
+hardware allows. Priority: **time-to-first-token (prefill)** first, **decode tok/s** second.
+
+## Hardware (fixed — no upgrades in scope)
+
+| Part | Spec | Notes |
+|---|---|---|
+| Machine | MacPro5,1, headless Ubuntu host | PCIe 2.0, SATA II |
+| CPU | 2× Xeon E5645 (Westmere), 12C/24T | SSE4.2/SSSE3, **no AVX/AVX2/FMA/F16C** |
+| RAM | 128 GB DDR3-1333 (8×16 GB), 2 NUMA nodes | ~40–45 GB/s total practical, NUMA-local |
+| GPU | Radeon RX 570 8 GB (Polaris, gfx803) | No ROCm support; use Vulkan (RADV). ~224 GB/s |
+| Disks | Bay 1: Samsung 850 EVO 250 GB (Mojave 10.14.6, rescue + OpenCore). Bay 2: OWC Mercury Extreme Pro **960 GB** (Ubuntu). 1 TB WD HDD removed (has un-backed-up data). | |
+
+## Boot setup (as built, 2026-12-10)
+
+The RX 570 (Sapphire Nitro, unflashed) shows **nothing** before an OS or OpenCore loads, so the
+Mac's own startup menu is invisible.
+
+**Boot chain:**
+1. Firmware `efi-boot-device` points to `\System\Library\CoreServices\boot.efi` on the
+   **Samsung's EFI partition** (UUID recorded privately). It was set with
+   `bless --mount … --setBoot` from **Mojave Recovery**; SIP blocks it in normal macOS.
+2. `boot.efi` is OpenCore's Bootstrap, which loads `EFI\OC\OpenCore.efi`.
+3. OpenCore is OCLP 3.0.0 (OC 1.0.6), **built on the Mac Pro itself**. Builds made on another Mac
+   never booted. Settings:
+   - AMD GOP Injection on (this gives the visible picker);
+   - SMBIOS spoof **None** (Minimal spoofs the board-id, so Mojave shows 🚫);
+   - OpenCore Debugging on (for now).
+4. Manual config edits (backup in `~/config.plist.oclp-debug-original` on Mojave):
+   - `Misc.Boot.LauncherOption = Disabled`. With OCLP's default `Full`, OpenCore re-registers itself
+     in BootOrder pointing at `OpenCore.efi` on every boot; that survived renaming `boot.efi` and
+     caused a boot loop.
+   - `Misc.BlessOverride += \EFI\ubuntu\grubx64.efi`. OCLP ships no ext4 driver, and root is on
+     LVM, so GRUB is used instead of OpenLinuxBoot.
+5. The picker shows Mojave ("MacPro5,1") and Ubuntu (unnamed entry), and Ubuntu boots fine.
+
+**Rescue:**
+- Choose Mojave in the picker.
+- If OpenCore itself breaks: pull the Ubuntu SSD and do a hardware NVRAM reset.
+- Editing the EFI partition from Mojave needs `sudo diskutil mount disk0s1`.
+
+**What didn't work** (don't retry):
+- Wiping macOS and relying on native firmware boot.
+- Blind Alt/C key selection of any USB stick (FAT, GUID, or blessed HFS+).
+- Blessing GRUB directly from Recovery (black screen).
+- OCLP builds made on a MacBook "for external machine".
+
+**Access** (set up 2026-12-10):
+- Static LAN IP via netplan (DHCP config backed up). Host-specific addresses live in the private homelab notes.
+- Tailscale from the official repo, tagged for the homelab ACL.
+- Temporary passwordless sudo for setup; narrow it after setup.
+
+**Ubuntu facts** (checked 2026-12-10):
+- 26.04.1, kernel 7.0.0-48.
+- Wired NIC `enp9s0`.
+- amdgpu loaded, `/dev/dri/renderD128`.
+- Root LV extended online to the full 891 GB PV (877 GB ext4, ~829 GB free) on 2026-12-10.
+- **Linux reports a single NUMA node (CPUs 0-23)**, so the firmware exposes no SRAT. This affects
+  roadmap phase 5.
+
+## Decisions
+
+**Platform**
+- Back up, then wipe both drives. Flash the **Ubuntu 26.04 LTS Server** ISO onto the existing USB.
+  Boot it from **OpenCore's picker before wiping the SSD**, with the external disk unplugged.
+- Headless. Ubuntu on the SSD; HDD as ext4 for `/srv/models` and data.
+- Development happens on the Mac Pro itself, driven over SSH.
+- Network:
+  - llama-server reachable over **Tailscale only**.
+  - SSH on LAN + Tailscale, key-only auth.
+  - llama-server runs as a systemd service.
+
+**Model and client**
+- **gpt-oss-20b, MXFP4** (≈13 GB, ~3.6B active, SWA keeps the KV cache small). Do a quick
+  bake-off first to confirm nothing newer in its class clearly beats it.
+- 64k context.
+- **OpenCode** on the MacBook → Tailscale → llama-server `/v1/chat/completions`.
+  - Custom provider: `openai-compatible` with `baseURL: http://<macpro-tailscale-host>:8080/v1`, models listed
+    explicitly.
+  - T3 Code dropped: it only drives agent CLIs, and the Codex path needs the Responses API, which
+    llama-server only translates and can't keep stateful.
+- Prompt caching:
+  - Measure `--swa-full` vs default SWA checkpoints; expect `--swa-full` to win, because
+    otherwise compaction forces a full reprocess.
+  - `--cache-ram` ≈ 32 GB.
+
+**Software architecture**
+- A Rust kernel crate, written with `std::arch` SSSE3/SSE4.1 intrinsics and
+  `#[target_feature]` on stable Rust, exposing a C ABI.
+- It is linked into llama.cpp, which is a **pinned git submodule plus a small patch set**: hooks in
+  the vec_dot/quantize dispatch, NUMA placement, and build glue. Upstream is pulled deliberately,
+  e.g. monthly, with a benchmark rerun.
+- llama.cpp keeps doing Vulkan prefill and offload, the server, loading and prompt caching.
+- A standalone Rust bench harness keeps a pure-Rust engine possible later.
+- Kernels are written to stay 1:1 portable to C, for possible upstreaming.
+- Own public repo (MIT/Apache-2.0).
+- Claude writes the kernels and the user reviews. Every kernel ships with:
+  - differential tests vs ggml's scalar reference (random blocks);
+  - a microbenchmark;
+  - a KL-divergence gate.
+
+**Measurement**
+- Headline: replay of a recorded OpenCode session → TTFT per turn and decode tok/s.
+- Tuning: `llama-bench` plus kernel microbenchmarks.
+- Quality gate: KL divergence vs the reference build before any change ships.
+
+## Roadmap
+
+Each phase is gated on benchmarks. Reorder if the data says so.
+
+0. **Install + baseline**
+   - Ubuntu; stock llama.cpp built with Vulkan and AVX off:
+     `-DGGML_VULKAN=ON -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF`.
+   - STREAM bandwidth per socket.
+   - Record an OpenCode session; baseline TTFT and tok/s.
+   - Compare with/without `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`, and `--swa-full` vs checkpoints.
+   - Optional: model bake-off.
+1. **Configuration wins only**
+   - Prompt cache, `--cache-ram`.
+   - `--n-cpu-moe` split, `-t 12`, `--numa distribute`.
+   - Batch/ubatch sizes, KV cache type.
+2. **Infrastructure**
+   - Rust crate, C ABI, submodule and patch hooks.
+   - Test and bench harness, replay tool.
+3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path, currently scalar.
+4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
+5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.
+6. **SSSE3 weight repack + medium-batch GEMM tile** for CPU-side batches.
+7. **Polaris Vulkan tuning** for prefill. The current GCN tuning was picked on Vega 20.
+
+Expectations (estimates, not measurements):
+- Prefill is won mainly by the GPU plus prompt caching. A 4k-token prompt is about 2 min of CPU
+  compute vs ~5–10 s on the RX 570 with weights streamed over PCIe.
+- The Westmere kernels mainly improve decode. The theoretical CPU ceiling for gpt-oss-20b experts
+  in RAM is ~15–20 tok/s.
+
+## Findings: llama.cpp on an SSE-only build
+
+Source read at commit `0bc838c` (2026-12-10). Paths are under `ggml/src/`.
+
+- **vec_dot** (`ggml-cpu/arch/x86/quants.c`):
+  - Only **q4_0** (L852) and q1_0 have SSSE3 paths.
+  - q8_0, **mxfp4** (L1000), iq4_nl, all K-quants (q4_K L2167, q5_K, q6_K) and all IQ types fall
+    back to **scalar C**.
+  - `quantize_row_q8_0/q8_1/q8_K` are scalar.
+- **Repack** (`ggml-cpu/repack.cpp` L4930+): every x86 path needs AVX2, so it is disabled on
+  Westmere.
+- **llamafile sgemm/tinyBLAS**: every path needs AVX or newer, so it is disabled.
+- **fp16→fp32**: a 256 KB lookup table, which is fine. F32 SIMD macros have an SSE3 branch.
+- **NUMA**: thread pinning only. There is no `mbind`/`set_mempolicy`, so weights land wherever they
+  are first touched.
+- **Vulkan**:
+  - No Polaris-specific code; the RX 570 falls into the `AMD_GCN` class.
+  - Large-tile tuning was chosen on Vega 20.
+  - The int8 dot-product shaders are enabled whenever the extension exists, even though Polaris has
+    no hardware dot4. Benchmark both ways.
+- **llama-server**:
+  - Serves `/v1/chat/completions`, `/v1/responses` (a stateless translation) and `/v1/messages`.
+  - `--jinja` is on by default, with a gpt-oss Harmony handler.
+  - `cache_prompt` is on by default.
+  - SWA models rely on `--ctx-checkpoints` unless `--swa-full` is set.
+  - `--slot-save-path` is manual only.
+  - Has `--cache-ram`.
+
+Interim tip: until the custom kernels exist, Q4_0 is the only common format with CPU SIMD here.
