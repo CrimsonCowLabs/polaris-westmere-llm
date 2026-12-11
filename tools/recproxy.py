@@ -104,6 +104,10 @@ def _delivered_chunks(events) -> int:
     return measure_stream(events[:-1], 0.0)["completion_chunks"]
 
 
+# Every reason incomplete_reason() can give.
+INCOMPLETE_REASONS = ("http_error", "client_aborted", "upstream_failed")
+
+
 def incomplete_reason(record):
     """Why a recorded request did not get its whole response, or None if it
     did: "http_error" (a status other than 200), "client_aborted" (the client

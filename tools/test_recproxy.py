@@ -12,7 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import session_report
-from recproxy import completed, incomplete_reason, make_proxy, measure_stream
+from recproxy import (INCOMPLETE_REASONS, completed, incomplete_reason,
+                      make_proxy, measure_stream)
 from replay import replay_cap
 
 
@@ -122,9 +123,12 @@ class IncompleteReason(unittest.TestCase):
             {"status": 200, "client_aborted": True, "upstream_failed": True}),
             "client_aborted")
 
+    def test_every_reason_has_a_record_shape(self):
+        self.assertEqual({r for _, _, r in RECORD_SHAPES if r},
+                         set(INCOMPLETE_REASONS))
+
     def test_the_session_report_has_a_label_for_every_reason(self):
-        reasons = {r for _, _, r in RECORD_SHAPES if r}
-        self.assertEqual(set(session_report.EXCLUDED), reasons)
+        self.assertEqual(set(session_report.EXCLUDED), set(INCOMPLETE_REASONS))
 
 
 UPSTREAM_BODY = (

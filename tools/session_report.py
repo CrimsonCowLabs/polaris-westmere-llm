@@ -38,7 +38,8 @@ def median(xs):
 
 # Each reason recproxy.incomplete_reason() gives: its label in the summary
 # line, singular and plural, in the order the summary lists them. A reason
-# recproxy adds later needs a label here (test_recproxy checks they match).
+# recproxy adds later needs a label here (test_recproxy checks the keys
+# against recproxy.INCOMPLETE_REASONS).
 EXCLUDED = {"http_error": ("HTTP error", "HTTP errors"),
             "client_aborted": ("client abort", "client aborts"),
             "upstream_failed": ("upstream failure", "upstream failures")}
@@ -48,7 +49,7 @@ def excluded_note(records):
     """The summary's note on the records that did not complete, e.g.
     ' (3 excluded: 1 HTTP error, 1 client abort, 1 upstream failure)';
     empty if every one did."""
-    reasons = [r for r in map(incomplete_reason, records) if r]
+    reasons = [why for why in map(incomplete_reason, records) if why]
     if not reasons:
         return ""
     counts = ", ".join(f"{n} {EXCLUDED[k][n > 1]}"
