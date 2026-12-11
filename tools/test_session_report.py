@@ -161,6 +161,24 @@ class Report(unittest.TestCase):
     def test_no_first_turn_line_without_an_agent_turn(self):
         self.assertNotIn("first turn", self.report([TITLE]))
 
+    def test_a_session_without_decode_timings_reports_decode_as_unknown(self):
+        # Every request capped before decode produced a rate (or every one failed).
+        def no_decode(ttft_ms, **extra):
+            r = dict(rec(ttft_ms, 1000.0), **extra)
+            del r["metrics"]["server_timings"]["predicted_per_second"]
+            return r
+        out = self.report([no_decode(5000.0), no_decode(None, status=500)])
+        self.assertIn("\nrequests 2 · TTFT median 5.0 s, max 5.0 s, total 5 s · "
+                      "decode median - tok/s\n", out)
+
+    def test_a_session_where_every_request_failed_still_reports(self):
+        failed = {"path": "/v1/chat/completions", "status": 500,
+                  "request": {"messages": []}, "metrics": {}}
+        out = self.report([failed, failed])
+        self.assertIn("\nrequests 2 · TTFT median - s, max - s, total - s · "
+                      "decode median - tok/s\n", out)
+        self.assertIn("\nhistory rewrites: none\n", out)
+
 
 if __name__ == "__main__":
     unittest.main()

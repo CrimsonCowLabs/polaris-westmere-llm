@@ -121,10 +121,12 @@ def main(path):
               f"{fmt(r['tg_n'], 'd')} | {fmt(r['tg_tps'], '.2f')} |")
     ttfts = [r["ttft_s"] for r in rs if r["ttft_s"]]
     tgs = [r["tg_tps"] for r in rs if r["tg_tps"]]
-    if ttfts:
-        print(f"\nrequests {len(rs)} · TTFT median {statistics.median(ttfts):.1f} s, "
-              f"max {max(ttfts):.1f} s, total {sum(ttfts):.0f} s · "
-              f"decode median {statistics.median(tgs):.2f} tok/s")
+    def median(xs):
+        return statistics.median(xs) if xs else None
+    print(f"\nrequests {len(rs)} · TTFT median {fmt(median(ttfts), '.1f')} s, "
+          f"max {fmt(max(ttfts, default=None), '.1f')} s, "
+          f"total {fmt(sum(ttfts) if ttfts else None, '.0f')} s · "
+          f"decode median {fmt(median(tgs), '.2f')} tok/s")
     warm = warm_turns(rs)
     if warm is not None:
         print(f"\nwarm turns {warm['requests']}: TTFT median {fmt(warm['ttft_median'], '.1f')} s, "
