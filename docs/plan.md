@@ -119,6 +119,20 @@ Mac's own startup menu is invisible.
     `--chat-template-kwargs {"current_date":"…"}`. Apart from that line, the prompts
     llama-server renders are byte-identical to stock. The cost is that the model sees the pinned
     date, not today's, until someone bumps it.
+- CPU runtime flags (#14, `docs/bench/phase1.md`):
+  - **`-t 12 -C 0xfff --cpu-strict 1`**: one decode thread pinned to each of the 12 physical
+    cores (CPUs 0–11 on this host). 12 threads beats 6/8/16/24, because decode is
+    memory-bound and HT siblings only contend. Unpinned, the scheduler sometimes stacks two
+    threads on one core, and decode swings between 3.8 and 4.6 tok/s. Pinned, it holds at
+    ~4.5 (+7% median in interleaved A/Bs). Warm-turn TTFT is unchanged (6.9 s), since
+    prefill runs on the GPU.
+  - **No `--numa`**: Linux sees one node (no SRAT), and every ggml NUMA path is gated on
+    more than one node, so `--numa distribute` is a no-op. Socket-local placement needs the
+    firmware fix (Phase 5).
+  - No `-tb`: with offload from batch 4, the CPU only runs batches of 1–3 tokens.
+  - `--load-mode none` (#13) confirmed: cold load 49 s vs 56 s with mmap, warm restart
+    8.5 s vs 6.6 s. It costs 6.6 GiB of pinned GTT memory, which RSS doesn't show, against
+    6.7 GiB of reclaimable page cache under mmap. No pressure on 124 GiB.
 
 **Software architecture**
 - A Rust kernel crate, written with `std::arch` SSSE3/SSE4.1 intrinsics and
