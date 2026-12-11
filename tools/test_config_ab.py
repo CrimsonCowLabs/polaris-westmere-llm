@@ -1,0 +1,261 @@
+import unittest
+
+from config_ab import (apply_overrides, env_value, failed_result, parse_config,
+                       parse_fdinfo, render_table, restoring, spilled_mib, summarize,
+                       with_env_value)
+
+ENV = """# /etc/default/llama-server: host-local
+LLAMA_HOST=10.0.0.5            # this host's address
+LLAMA_PORT=8080
+LLAMA_ARGS=-a gpt-oss-20b -c 65536 --n-cpu-moe 14 --metrics
+"""
+
+
+class EnvFile(unittest.TestCase):
+    def test_reads_value_without_trailing_comment(self):
+        self.assertEqual(env_value(ENV, "LLAMA_HOST"), "10.0.0.5")
+        self.assertEqual(env_value(ENV, "LLAMA_ARGS"),
+                         "-a gpt-oss-20b -c 65536 --n-cpu-moe 14 --metrics")
+
+    def test_hash_inside_a_value_is_not_a_comment(self):
+        env = "LLAMA_ARGS=-ot blk\\.#1=CPU --metrics   # note\n"
+        self.assertEqual(env_value(env, "LLAMA_ARGS"), "-ot blk\\.#1=CPU --metrics")
+
+    def test_rewrites_only_the_named_line(self):
+        out = with_env_value(ENV, "LLAMA_ARGS", "-a x --swa-full")
+        self.assertEqual(out, ENV.replace(
+            "-a gpt-oss-20b -c 65536 --n-cpu-moe 14 --metrics", "-a x --swa-full"))
+
+
+BASE = "-a gpt-oss-20b -c 65536 -ngl 99 --n-cpu-moe 14 -t 12 --metrics"
+
+
+class Configs(unittest.TestCase):
+    def test_override_replaces_existing_flag_value_in_place(self):
+        self.assertEqual(apply_overrides(BASE, "--n-cpu-moe 18"),
+                         "-a gpt-oss-20b -c 65536 -ngl 99 --n-cpu-moe 18 -t 12 --metrics")
+
+    def test_new_flags_are_appended_with_or_without_values(self):
+        self.assertEqual(apply_overrides(BASE, "--swa-full -ctk q8_0"),
+                         BASE + " --swa-full -ctk q8_0")
+
+    def test_empty_override_is_the_base_config(self):
+        self.assertEqual(apply_overrides(BASE, ""), BASE)
+
+    def test_config_spec_is_name_equals_overrides(self):
+        self.assertEqual(parse_config("swa-full=--n-cpu-moe 18 --swa-full"),
+                         ("swa-full", "--n-cpu-moe 18 --swa-full"))
+        self.assertEqual(parse_config("baseline="), ("baseline", ""))
+
+    def test_config_spec_needs_a_file_safe_name(self):
+        for bad in ("--n-cpu-moe 12", "=--swa-full", "a b=--x"):
+            with self.assertRaises(ValueError):
+                parse_config(bad)
+
+
+def row(ttft_s=None, cache_n=None, prompt_n=None, tg_tps=None):
+    return {"ttft_s": ttft_s, "cache_n": cache_n, "prompt_n": prompt_n,
+            "pp_tps": None, "tg_n": None, "tg_tps": tg_tps}
+
+
+class Summary(unittest.TestCase):
+    def test_ttft_median_p90_max_total(self):
+        s = summarize([row(t) for t in (7, 1, 10, 3, 5, 2, 9, 4, 8, 6)])
+        self.assertEqual((s["ttft_median"], s["ttft_p90"], s["ttft_max"], s["ttft_total"]),
+                         (5.5, 9, 10, 55))
+        self.assertEqual(s["requests"], 10)
+
+    def test_requests_without_a_token_are_left_out_of_ttft(self):
+        s = summarize([row(2.0), row(None), row(4.0)])
+        self.assertEqual((s["ttft_median"], s["ttft_total"], s["requests"]), (3.0, 6.0, 3))
+
+    def test_cached_share_is_cached_over_all_prompt_tokens(self):
+        s = summarize([row(1, cache_n=0, prompt_n=1000),
+                       row(1, cache_n=1000, prompt_n=200),
+                       row(1, cache_n=1200, prompt_n=600)])
+        self.assertAlmostEqual(s["cached_share"], 2200 / 4000)
+
+    def test_decode_median(self):
+        s = summarize([row(1, tg_tps=4.0), row(1, tg_tps=5.0), row(1, tg_tps=None),
+                       row(1, tg_tps=4.5)])
+        self.assertEqual(s["decode_median"], 4.5)
+
+    def test_empty_replay_has_no_numbers(self):
+        s = summarize([row(None)])
+        self.assertIsNone(s["ttft_median"])
+        self.assertIsNone(s["cached_share"])
+        self.assertIsNone(s["decode_median"])
+
+
+class FakeService:
+    """In-memory stand-in for the systemd unit + its EnvironmentFile."""
+
+    def __init__(self, env, backup=None):
+        self.env, self.backup, self.restarts = env, backup, 0
+
+    def read_env(self):
+        return self.env
+
+    def write_env(self, text):
+        self.env = text
+
+    def read_backup(self):
+        return self.backup
+
+    def save_backup(self, text):
+        self.backup = text
+
+    def remove_backup(self):
+        self.backup = None
+
+    def restart(self):
+        self.restarts += 1
+
+    def wait_healthy(self):
+        pass
+
+
+class Restore(unittest.TestCase):
+    def run_guarded(self, svc, exc=None):
+        with restoring(svc):
+            svc.write_env(with_env_value(ENV, "LLAMA_ARGS", "--n-cpu-moe 12"))
+            svc.restart()
+            if exc:
+                raise exc
+
+    def assert_restored(self, svc):
+        self.assertEqual(svc.env, ENV)
+        self.assertEqual(svc.restarts, 2)
+        self.assertIsNone(svc.backup)
+
+    def test_restores_after_success(self):
+        svc = FakeService(ENV)
+        self.run_guarded(svc)
+        self.assert_restored(svc)
+
+    def test_restores_after_failure_and_reraises(self):
+        svc = FakeService(ENV)
+        with self.assertRaises(RuntimeError):
+            self.run_guarded(svc, RuntimeError("server never became healthy"))
+        self.assert_restored(svc)
+
+    def test_restores_after_ctrl_c(self):
+        svc = FakeService(ENV)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_guarded(svc, KeyboardInterrupt())
+        self.assert_restored(svc)
+
+    def test_slow_restored_server_does_not_mask_the_outcome(self):
+        svc = FakeService(ENV)
+
+        def never_healthy():
+            raise RuntimeError("not healthy after 300 s")
+        svc.wait_healthy = never_healthy
+        self.run_guarded(svc)  # no exception
+        self.assert_restored(svc)
+
+    def test_keeps_backup_while_running(self):
+        svc = FakeService(ENV)
+        with restoring(svc):
+            self.assertEqual(svc.backup, ENV)
+
+    def test_refuses_to_start_over_a_backup_from_an_unrestored_run(self):
+        modified = with_env_value(ENV, "LLAMA_ARGS", "--n-cpu-moe 12")
+        svc = FakeService(modified, backup=ENV)
+        with self.assertRaises(RuntimeError):
+            with restoring(svc):
+                self.fail("must not run")
+        self.assertEqual((svc.env, svc.backup, svc.restarts), (modified, ENV, 0))
+
+
+def result(name, args, spill=False, decode=None, **summary):
+    s = {"requests": 20, "ttft_median": 10.6, "ttft_p90": 30.04, "ttft_max": 67.0,
+         "ttft_total": 252.4, "cached_share": 0.9123, "decode_median": 4.9}
+    s.update(summary)
+    return {"name": name, "args": args, "summary": s, "decode": decode,
+            "mem": {"vram_peak_mib": 7656.4, "gtt_peak_mib": 950.2,
+                    "spilled_mib": 692.0 if spill else 0.0, "spill": spill}}
+
+
+class Table(unittest.TestCase):
+    def test_one_row_per_config_with_every_column(self):
+        md = render_table([result("swa-checkpoints", "--n-cpu-moe 14", decode=4.88),
+                           result("swa-full", "--n-cpu-moe 18 --swa-full",
+                                  ttft_median=None, ttft_p90=None, ttft_max=None,
+                                  ttft_total=None, cached_share=None)])
+        lines = md.splitlines()
+        self.assertEqual(lines[0], "| Config | TTFT median | p90 | max | total | cached "
+                                   "| peak VRAM | peak GTT | decode |")
+        self.assertEqual(lines[1], "|---|--:|--:|--:|--:|--:|--:|--:|--:|")
+        self.assertEqual(lines[2], "| swa-checkpoints | 10.6 s | 30.0 s | 67.0 s | 252 s "
+                                   "| 91.2% | 7656 MiB | 950 MiB | 4.88 tok/s |")
+        self.assertEqual(lines[3], "| swa-full | – | – | – | – | – | 7656 MiB | 950 MiB | – |")
+        self.assertIn("- `swa-full`: `--n-cpu-moe 18 --swa-full`", lines)
+
+    def test_spill_is_flagged_in_the_row_and_called_out_loudly(self):
+        md = render_table([result("n12", "--n-cpu-moe 12", spill=True)])
+        row_line = md.splitlines()[2]
+        self.assertIn("950 MiB **SPILL**", row_line)
+        self.assertIn("**WARNING: `n12` spilled VRAM into GTT", md)
+        self.assertIn("6–7×", md)
+
+    def test_failed_config_gets_a_row_and_its_error(self):
+        md = render_table([result("a", ""), failed_result("n10", "--n-cpu-moe 10",
+                                                          "llama-server not healthy")])
+        self.assertIn("| n10 | failed | – | – | – | – | – | – | – |", md)
+        self.assertIn("> `n10` failed: llama-server not healthy", md)
+
+    def test_no_warning_without_spill(self):
+        self.assertNotIn("WARNING", render_table([result("a", "")]))
+
+
+FDINFO_N12 = """pos:\t0
+drm-driver:\tamdgpu
+drm-client-id:\t202
+drm-total-gtt:\t1813716 KiB
+drm-memory-vram:\t7908852 KiB
+drm-memory-gtt: \t1813716 KiB
+drm-memory-cpu: \t0 KiB
+amd-evicted-vram:\t0 KiB
+amd-requested-vram:\t8617488 KiB
+amd-requested-gtt:\t1105080 KiB
+drm-engine-gfx:\t1644710665 ns
+"""
+
+
+def fdinfo(client, vram, gtt, req_vram, req_gtt):
+    return (f"drm-driver:\tamdgpu\ndrm-client-id:\t{client}\n"
+            f"drm-memory-vram:\t{vram} KiB\ndrm-memory-gtt: \t{gtt} KiB\n"
+            f"amd-requested-vram:\t{req_vram} KiB\namd-requested-gtt:\t{req_gtt} KiB\n")
+
+
+class Spill(unittest.TestCase):
+    # /proc/<llama-server>/fdinfo on the RX 570, 64k context, mid-prefill.
+    def test_reads_amdgpu_fdinfo(self):
+        self.assertEqual(parse_fdinfo(FDINFO_N12),
+                         {"client": "202", "vram": 7908852, "gtt": 1813716,
+                          "requested_vram": 8617488, "requested_gtt": 1105080})
+
+    def test_other_fds_are_ignored(self):
+        self.assertIsNone(parse_fdinfo("pos:\t0\nflags:\t02\n"))
+
+    def test_n_cpu_moe_12_has_requested_vram_living_in_gtt(self):
+        # 8617488 - 7908852 KiB requested as VRAM but not resident there
+        self.assertAlmostEqual(spilled_mib([parse_fdinfo(FDINFO_N12)]), 708636 / 1024)
+
+    def test_fitting_config_spills_nothing_however_much_gtt_it_asks_for(self):
+        # --swa-full asks for more GTT than --n-cpu-moe 14 does; that's not a spill.
+        self.assertEqual(spilled_mib([parse_fdinfo(fdinfo(7, 7789596, 1362000,
+                                                          7789596, 1362000))]), 0)
+
+    def test_sums_distinct_clients_once(self):
+        a = parse_fdinfo(fdinfo(1, 100, 0, 1124, 0))
+        b = parse_fdinfo(fdinfo(2, 0, 0, 2048, 0))
+        self.assertEqual(spilled_mib([a, a, b]), 3.0)
+
+    def test_no_amd_counters_means_no_verdict(self):
+        self.assertIsNone(spilled_mib([]))
+
+
+if __name__ == "__main__":
+    unittest.main()
