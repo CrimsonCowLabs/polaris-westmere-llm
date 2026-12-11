@@ -143,8 +143,8 @@ server per config:
 
 **Checkpoints win on this session.** `--swa-full`'s extra ~1.5 GB of KV pushes 4 more expert layers
 to the CPU, which costs ~22% of decode. This session never compacted its context, though, and
-compaction is the case `--swa-full` was expected to win. Follow-up: #12. The service keeps
-checkpoints.
+compaction is the case `--swa-full` was expected to win. #12 measured a compacting session:
+checkpoints win there too (`docs/bench/phase1.md`). The service keeps checkpoints.
 
 ## First turn vs title generation (#10)
 

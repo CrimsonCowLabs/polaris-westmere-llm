@@ -89,8 +89,15 @@ Mac's own startup menu is invisible.
   - T3 Code dropped: it only drives agent CLIs, and the Codex path needs the Responses API, which
     llama-server only translates and can't keep stateful.
 - Prompt caching:
-  - Measure `--swa-full` vs default SWA checkpoints; expect `--swa-full` to win, because
-    otherwise compaction forces a full reprocess.
+  - **Default SWA checkpoints, not `--swa-full`** (#12, `docs/bench/phase1.md`). The plan
+    expected `--swa-full` to win because compaction would force a full reprocess under
+    checkpoints. Measured on a session with an OpenCode compaction, it doesn't: llama.cpp
+    checkpoints the start of the first user message, so after the rewrite only the summary
+    turn is prefilled (11.2 s TTFT; `--swa-full` reprocessed all 11.6k tokens, 72.6 s).
+    Checkpoints also win without compaction. The trade-off: `--swa-full`'s ~1.5 GB of extra
+    KV would push 4 more expert layers to the CPU (`--n-cpu-moe 18`) and cost 19–34% of
+    decode, while checkpoints only depend on llama.cpp's checkpoint placement. Recheck
+    after llama.cpp upgrades, as with any upgrade. Default `--ctx-checkpoints` is enough.
   - `--cache-ram` ≈ 32 GB.
   - The chat template's `Current date:` line is pinned (#11), because the stock gpt-oss template
     calls `strftime_now` at every render and the new date invalidates the whole cache at midnight.
@@ -122,7 +129,7 @@ Mac's own startup menu is invisible.
 
 ## Roadmap
 
-Phase 0 results: `docs/bench/phase0.md` in the project repo.
+Phase 0 results: `docs/bench/phase0.md` in the project repo. Phase 1: `docs/bench/phase1.md`.
 
 Each phase is gated on benchmarks. Reorder if the data says so.
 
