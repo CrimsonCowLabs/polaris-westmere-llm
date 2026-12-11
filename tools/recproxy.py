@@ -1,0 +1,146 @@
+"""Recording proxy for llama-server's OpenAI-compatible API.
+
+Sits between a client (OpenCode) and llama-server, passes every byte through
+unchanged, and appends one JSONL record per POST: the request body (for replay)
+plus client-side TTFT / decode rate and llama-server's own timings.
+
+    python3 tools/recproxy.py --listen 127.0.0.1:8081 \\
+        --upstream http://127.0.0.1:8080 --record sessions/run1.jsonl
+"""
+
+import argparse
+import http.client
+import json
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# Hop-by-hop headers are not forwarded; the proxy re-frames the body itself.
+_HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer",
+               "upgrade", "proxy-authorization", "proxy-authenticate"}
+
+
+def _parse_sse_line(line: bytes):
+    """Return the JSON chunk carried by an SSE `data:` line, or None."""
+    if not line.startswith(b"data: "):
+        return None
+    payload = line[len(b"data: "):].strip()
+    if not payload or payload == b"[DONE]":
+        return None
+    try:
+        return json.loads(payload)
+    except ValueError:
+        return None
+
+
+def _has_token(chunk) -> bool:
+    for choice in chunk.get("choices") or []:
+        delta = choice.get("delta") or {}
+        if (delta.get("content") or delta.get("reasoning_content")
+                or delta.get("tool_calls")):
+            return True
+    return False
+
+
+def measure_stream(events, t_request):
+    """Measure one streamed completion.
+
+    `events` is an iterable of (monotonic_time, sse_line) pairs, as seen by the
+    client. Returns TTFT, client-side decode rate (one chunk ≈ one token for
+    llama-server), and llama-server's own `timings` from the final chunk.
+    """
+    first = last = None
+    n = 0
+    timings = None
+    for t, line in events:
+        chunk = _parse_sse_line(line)
+        if chunk is None:
+            continue
+        if "timings" in chunk:
+            timings = chunk["timings"]
+        if not _has_token(chunk):
+            continue
+        n += 1
+        if first is None:
+            first = t
+        last = t
+    return {
+        "ttft_ms": (first - t_request) * 1000.0 if first is not None else None,
+        "completion_chunks": n,
+        "decode_tps": (n - 1) / (last - first) if n > 1 and last > first else None,
+        "server_timings": timings,
+    }
+
+
+def make_proxy(listen, upstream, record_path):
+    """Build (but don't start) a recording proxy server."""
+    up = urllib.parse.urlsplit(upstream)
+    record_path = Path(record_path)
+    record_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.0"  # close after each response; no re-chunking
+
+        def _forward(self, body):
+            conn = http.client.HTTPConnection(up.hostname, up.port, timeout=3600)
+            headers = {k: v for k, v in self.headers.items()
+                       if k.lower() not in _HOP_BY_HOP and k.lower() != "host"}
+            t_request = time.monotonic()
+            conn.request(self.command, self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            self.send_response_only(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                if k.lower() not in _HOP_BY_HOP:
+                    self.send_header(k, v)
+            self.end_headers()
+            events = []
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                events.append((time.monotonic(), line))
+                self.wfile.write(line)
+                self.wfile.flush()
+            conn.close()
+            return t_request, resp.status, events
+
+        def do_GET(self):
+            self._forward(None)
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            wall = time.time()
+            t_request, status, events = self._forward(body)
+            try:
+                request = json.loads(body)
+            except ValueError:
+                request = body.decode("utf-8", "replace")
+            record = {"ts": wall, "path": self.path, "status": status,
+                      "request": request,
+                      "metrics": measure_stream(events, t_request)}
+            with lock, record_path.open("a") as f:
+                f.write(json.dumps(record) + "\n")
+
+        def log_message(self, *args):
+            pass
+
+    return ThreadingHTTPServer(listen, Handler)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--listen", default="127.0.0.1:8081")
+    ap.add_argument("--upstream", default="http://127.0.0.1:8080")
+    ap.add_argument("--record", required=True)
+    a = ap.parse_args()
+    host, port = a.listen.rsplit(":", 1)
+    server = make_proxy((host, int(port)), a.upstream, a.record)
+    print(f"recording {a.listen} -> {a.upstream} into {a.record}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

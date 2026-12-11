@@ -13,7 +13,7 @@ hardware allows. Priority: **time-to-first-token (prefill)** first, **decode tok
 |---|---|---|
 | Machine | MacPro5,1, headless Ubuntu host | PCIe 2.0, SATA II |
 | CPU | 2× Xeon E5645 (Westmere), 12C/24T | SSE4.2/SSSE3, **no AVX/AVX2/FMA/F16C** |
-| RAM | 128 GB DDR3-1333 (8×16 GB), 2 NUMA nodes | ~40–45 GB/s total practical, NUMA-local |
+| RAM | 128 GB DDR3-1333 (8×16 GB, 4 per CPU on 3 channels) | **Measured ~21.5 GB/s total, ~12.6 GB/s per socket** (STREAM triad, Phase 0). The earlier estimate was 40–45 |
 | GPU | Radeon RX 570 8 GB (Polaris, gfx803) | No ROCm support; use Vulkan (RADV). ~224 GB/s |
 | Disks | Bay 1: Samsung 850 EVO 250 GB (Mojave 10.14.6, rescue + OpenCore). Bay 2: OWC Mercury Extreme Pro **960 GB** (Ubuntu). 1 TB WD HDD removed (has un-backed-up data). | |
 
@@ -112,11 +112,14 @@ Mac's own startup menu is invisible.
 
 ## Roadmap
 
+Phase 0 results: `docs/bench/phase0.md` in the project repo.
+
 Each phase is gated on benchmarks. Reorder if the data says so.
 
 0. **Install + baseline**
    - Ubuntu; stock llama.cpp built with Vulkan and AVX off:
-     `-DGGML_VULKAN=ON -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF`.
+     `-DGGML_VULKAN=ON -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF` **plus
+     `-DGGML_BMI2=OFF`** (it defaults ON and SIGILLs on Westmere). See `scripts/build-llama-stock.sh`.
    - STREAM bandwidth per socket.
    - Record an OpenCode session; baseline TTFT and tok/s.
    - Compare with/without `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`, and `--swa-full` vs checkpoints.
@@ -137,8 +140,8 @@ Each phase is gated on benchmarks. Reorder if the data says so.
 Expectations (estimates, not measurements):
 - Prefill is won mainly by the GPU plus prompt caching. A 4k-token prompt is about 2 min of CPU
   compute vs ~5–10 s on the RX 570 with weights streamed over PCIe.
-- The Westmere kernels mainly improve decode. The theoretical CPU ceiling for gpt-oss-20b experts
-  in RAM is ~15–20 tok/s.
+- The Westmere kernels mainly improve decode. With the measured ~21 GB/s, the CPU ceiling for
+  gpt-oss-20b experts in RAM is ~11 tok/s. Stock scalar code reaches 2.8 tok/s (Phase 0).
 
 ## Findings: llama.cpp on an SSE-only build
 
@@ -158,8 +161,8 @@ Source read at commit `0bc838c` (2026-12-10). Paths are under `ggml/src/`.
 - **Vulkan**:
   - No Polaris-specific code; the RX 570 falls into the `AMD_GCN` class.
   - Large-tile tuning was chosen on Vega 20.
-  - The int8 dot-product shaders are enabled whenever the extension exists, even though Polaris has
-    no hardware dot4. Benchmark both ways.
+  - Integer dot product: RADV exposes the extension on Polaris but marks nothing as accelerated, and
+    llama.cpp reports `int dot: 0`. The A/B made no difference (Phase 0).
 - **llama-server**:
   - Serves `/v1/chat/completions`, `/v1/responses` (a stateless translation) and `/v1/messages`.
   - `--jinja` is on by default, with a gpt-oss Harmony handler.

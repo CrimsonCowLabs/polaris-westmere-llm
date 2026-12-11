@@ -1,0 +1,26 @@
+[Unit]
+Description=llama-server (gpt-oss-20b) on the tailnet
+Documentation=https://github.com/CrimsonCowLabs/polaris-westmere-llm
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=aaron
+SupplementaryGroups=render video
+EnvironmentFile=/etc/default/llama-server
+# Bind to the Tailscale address only (LAN can't reach it). Wait for tailscale0
+# to hold that address, or the bind fails at boot.
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip -o addr show dev tailscale0 2>/dev/null | grep -qF " ${LLAMA_HOST}/" && exit 0; sleep 1; done; echo "tailscale0 has no ${LLAMA_HOST}" >&2; exit 1'
+ExecStart=/bin/sh -c 'exec "${LLAMA_BIN}" --host "${LLAMA_HOST}" --port "${LLAMA_PORT}" -m "${LLAMA_MODEL}" ${LLAMA_ARGS}'
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=180
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

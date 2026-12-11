@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "macpro": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Mac Pro llama-server",
+      "options": {
+        "baseURL": "http://{env:MACPRO_HOST}:{env:MACPRO_PORT}/v1"
+      },
+      "models": {
+        "gpt-oss-20b": {
+          "name": "gpt-oss-20b (Mac Pro)",
+          "limit": { "context": 65536, "output": 8192 }
+        }
+      }
+    }
+  },
+  "model": "macpro/gpt-oss-20b"
+}
