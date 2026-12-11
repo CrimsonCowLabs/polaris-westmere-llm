@@ -99,6 +99,19 @@ Mac's own startup menu is invisible.
     decode, while checkpoints only depend on llama.cpp's checkpoint placement. Recheck
     after llama.cpp upgrades, as with any upgrade. Default `--ctx-checkpoints` is enough.
   - `--cache-ram` ≈ 32 GB.
+- Small-batch prefill (#13, `docs/bench/phase1.md`):
+  - **`--load-mode none`** keeps the CPU experts in a pinned `Vulkan_Host` buffer (6.2 GB)
+    instead of mmapped pages. That halves the fixed PCIe cost of every offloaded ubatch
+    (~2.3 s → ~1.2 s) and lifts pp1024 from 187 to 260 t/s, with no change to decode.
+  - **`GGML_OP_OFFLOAD_MIN_BATCH=4`** (env file). Offloading beats the scalar CPU path from
+    batch 4 once the weights are pinned; the default of 32 was too high. It matters because
+    llama-server always runs a prompt's last 4 tokens as their own batch (for a checkpoint).
+    Batch 1 (decode) stays on the CPU.
+  - Together, on the Phase 0 session: warm-turn TTFT median 9.1 → 6.9 s, session TTFT total
+    259 → 202 s.
+  - The old explanation (100–600-token turns falling below the offload threshold) was wrong:
+    they were already offloaded. Phase 3 kernels should move the crossover up, so re-run
+    `bench/phase1/prefill-sweep.sh` after them.
   - The chat template's `Current date:` line is pinned (#11), because the stock gpt-oss template
     calls `strftime_now` at every render and the new date invalidates the whole cache at midnight.
     No kwarg can override it, so `deploy/gpt-oss-pinned-date.jinja` is the stock GGUF template

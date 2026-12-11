@@ -122,7 +122,9 @@ Findings:
 2. **Small-batch prefill is slow: 13–38 t/s for 100–200-token follow-ups**, so even a tiny
    tool result costs ~5–6 s TTFT. Below the GPU op-offload batch threshold, the CPU-resident
    experts go through the scalar MXFP4 path. Phase 3/4 kernels should help warm TTFT, not only
-   decode.
+   decode. **Corrected in #13:** batches of 32+ tokens were already offloaded. The cost is a
+   fixed PCIe stream of the CPU experts per ubatch, which `--load-mode none` halves
+   (`docs/bench/phase1.md`).
 3. **Prompt cache invalidated at midnight UTC.** Row 3 reprocessed everything (`cache_n = 0`,
    the server picked its slot by LRU, not by LCP). The gpt-oss template renders
    `Current date: YYYY-MM-DD` in the first ~30 tokens, and the host runs on UTC. Every session
