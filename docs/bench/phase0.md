@@ -127,8 +127,8 @@ Findings:
    the server picked its slot by LRU, not by LCP). The gpt-oss template renders
    `Current date: YYYY-MM-DD` in the first ~30 tokens, and the host runs on UTC. Every session
    alive at 00:00 UTC (16:00 Pacific) loses its whole cache once. **Mitigated 2026-12-10:** the host
-   timezone is now America/Los_Angeles, so the miss happens at local midnight. Pinning the date
-   in a custom template would remove it entirely (Phase 1, optional).
+   timezone is now America/Los_Angeles, so the miss happens at local midnight. **Fixed in #11:**
+   the service now renders with a pinned date. See "Pinned chat-template date" below.
 4. Decode stays at 4.2–4.9 tok/s up to 25k context; generation dominates wall-clock.
 
 ## `--swa-full` vs SWA checkpoints (`bench/phase0/swa-ab.sh`)
@@ -178,3 +178,44 @@ compacts would send one; that is #12's territory.
 
 Chosen: disable the title agent; the service stays at `--parallel 1`. The cost is that sessions
 keep OpenCode's default title instead of a generated one.
+
+## Pinned chat-template date (#11)
+
+The stock gpt-oss template renders `"Current date: " + strftime_now("%Y-%m-%d")` (llama.cpp's
+`strftime_now` reads the clock at every render, in local time), with no kwarg to override it. So
+the first request after midnight shares only ~20 tokens with the cache.
+`deploy/gpt-oss-pinned-date.jinja` is the GGUF's own template (byte-identical to llama.cpp's
+`models/templates/openai-gpt-oss-120b.jinja`). It differs in two places: a comment line, and
+the date line, which reads `current_date` when it's defined and otherwise falls back to
+`strftime_now`. The service sets
+`--chat-template-kwargs '{"current_date":"…"}'`, and a client may override that per request.
+llama.cpp applies its gpt-oss `{%- if false %}` workaround to override templates too, and
+`/props` reports the same `chat_template_caps` for both templates.
+
+Checked with `tools/template_check.py` (a fixed request with tools, a tool call and its result,
+`reasoning_effort: high`) against CPU-only llama-servers on loopback under libfaketime clocks:
+
+| Servers (clock) | Verdict |
+|---|---|
+| stock 2026-12-10 vs stock 2026-12-11 | date-only (the bug) |
+| pinned 2026-12-10 vs pinned 2027-03-01 | **byte-identical** |
+| stock 2026-12-10 vs pinned (pinned to 2026-12-10) | **byte-identical** |
+| stock 2026-12-11 vs pinned 2027-03-01 | date-only |
+| systemd service with the pinned config vs pinned side server | byte-identical |
+
+All 20 recorded Phase 0 requests (real OpenCode system prompt and tools, 2.8–101k chars)
+give the same three verdicts.
+
+Replay of the Phase 0 session through `tools/config_ab.py` (generation capped at 8 tokens,
+fresh server per config):
+
+| Config | TTFT median | p90 | max | total | cached | peak VRAM | peak GTT |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| stock template | 10.6 s | 22.0 s | 67.0 s | 252 s | 92.6% | 7687 MiB | 1084 MiB |
+| pinned date | 10.6 s | 22.0 s | 66.9 s | 252 s | 92.6% | 7687 MiB | 1084 MiB |
+
+No regression. Per-request `cache_n` matches stock to within 4 tokens.
+
+Gotcha: write the JSON single-quoted in `LLAMA_ARGS`. systemd substitutes `${LLAMA_ARGS}`
+into the unit's `sh -c` script, so a bare `{"current_date":…}` reaches llama-server as
+`{current_date:…}`, and the server exits with a JSON parse error.

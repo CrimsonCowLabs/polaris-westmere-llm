@@ -92,6 +92,13 @@ Mac's own startup menu is invisible.
   - Measure `--swa-full` vs default SWA checkpoints; expect `--swa-full` to win, because
     otherwise compaction forces a full reprocess.
   - `--cache-ram` ≈ 32 GB.
+  - The chat template's `Current date:` line is pinned (#11), because the stock gpt-oss template
+    calls `strftime_now` at every render and the new date invalidates the whole cache at midnight.
+    No kwarg can override it, so `deploy/gpt-oss-pinned-date.jinja` is the stock GGUF template
+    with that line reading `current_date` (falling back to today), set with
+    `--chat-template-kwargs {"current_date":"…"}`. Apart from that line, the prompts
+    llama-server renders are byte-identical to stock. The cost is that the model sees the pinned
+    date, not today's, until someone bumps it.
 
 **Software architecture**
 - A Rust kernel crate, written with `std::arch` SSSE3/SSE4.1 intrinsics and
