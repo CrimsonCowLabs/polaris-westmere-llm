@@ -1,8 +1,11 @@
+import tempfile
 import unittest
+from pathlib import Path
 
-from config_ab import (apply_overrides, config_env_text, env_by_config, env_value, failed_result, parse_config,
-                       parse_fdinfo, render_table, restoring, spilled_mib, summarize,
-                       parse_config_env, with_env_line, with_env_value)
+from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_config, env_value,
+                       failed_result, is_spill, parse_config, parse_fdinfo, render_table,
+                       restoring, spill_reasons, spilled_mib, summarize, parse_config_env, with_env_line,
+                       with_env_value)
 
 ENV = """# /etc/default/llama-server: host-local
 LLAMA_HOST=10.0.0.5            # this host's address
@@ -218,12 +221,13 @@ class Restore(unittest.TestCase):
         self.assertEqual((svc.env, svc.backup, svc.restarts), (modified, ENV, 0))
 
 
-def result(name, args, spill=False, decode=None, **summary):
+def result(name, args, spill=False, decode=None, gtt_growth=0.0, **summary):
     s = {"requests": 20, "ttft_median": 10.6, "ttft_p90": 30.04, "ttft_max": 67.0,
          "ttft_total": 252.4, "cached_share": 0.9123, "decode_median": 4.9}
     s.update(summary)
     return {"name": name, "args": args, "summary": s, "decode": decode,
             "mem": {"vram_peak_mib": 7656.4, "gtt_peak_mib": 950.2,
+                    "gtt_growth_mib": gtt_growth,
                     "spilled_mib": 692.0 if spill else 0.0, "spill": spill}}
 
 
@@ -235,11 +239,12 @@ class Table(unittest.TestCase):
                                   ttft_total=None, cached_share=None)])
         lines = md.splitlines()
         self.assertEqual(lines[0], "| Config | TTFT median | p90 | max | total | cached "
-                                   "| peak VRAM | peak GTT | decode |")
-        self.assertEqual(lines[1], "|---|--:|--:|--:|--:|--:|--:|--:|--:|")
+                                   "| peak VRAM | peak GTT | GTT growth | decode |")
+        self.assertEqual(lines[1], "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
         self.assertEqual(lines[2], "| swa-checkpoints | 10.6 s | 30.0 s | 67.0 s | 252 s "
-                                   "| 91.2% | 7656 MiB | 950 MiB | 4.88 tok/s |")
-        self.assertEqual(lines[3], "| swa-full | – | – | – | – | – | 7656 MiB | 950 MiB | – |")
+                                   "| 91.2% | 7656 MiB | 950 MiB | +0 MiB | 4.88 tok/s |")
+        self.assertEqual(lines[3], "| swa-full | – | – | – | – | – | 7656 MiB | 950 MiB "
+                                   "| +0 MiB | – |")
         self.assertIn("- `swa-full`: `--n-cpu-moe 18 --swa-full`", lines)
 
     def test_spill_is_flagged_in_the_row_and_called_out_loudly(self):
@@ -252,7 +257,7 @@ class Table(unittest.TestCase):
     def test_failed_config_gets_a_row_and_its_error(self):
         md = render_table([result("a", ""), failed_result("n10", "--n-cpu-moe 10",
                                                           "llama-server not healthy")])
-        self.assertIn("| n10 | failed | – | – | – | – | – | – | – |", md)
+        self.assertIn("| n10 | failed | – | – | – | – | – | – | – | – |", md)
         self.assertIn("> `n10` failed: llama-server not healthy", md)
 
     def test_extra_env_lines_are_listed_with_the_args(self):
@@ -262,6 +267,18 @@ class Table(unittest.TestCase):
         self.assertIn("- `min4`: `-t 12` with env `GGML_OP_OFFLOAD_MIN_BATCH=4`, `X=y z`",
                       md.splitlines())
         self.assertIn("- `plain`: `-t 6`", md.splitlines())
+
+    def test_gtt_growth_spill_is_called_out_with_the_growth(self):
+        r = result("n12", "--n-cpu-moe 12", gtt_growth=700.4)
+        r["mem"].update(spilled_mib=None, spill=True)
+        md = render_table([r])
+        self.assertIn("| 950 MiB **SPILL** | +700 MiB |", md.splitlines()[2])
+        self.assertIn("GTT grew 700 MiB during the replay (no fdinfo", md)
+
+    def test_results_from_before_growth_tracking_still_render(self):
+        r = result("old", "", decode=4.9)
+        del r["mem"]["gtt_growth_mib"]
+        self.assertIn("| 950 MiB | – | 4.90 tok/s |", render_table([r]).splitlines()[2])
 
     def test_no_warning_without_spill(self):
         self.assertNotIn("WARNING", render_table([result("a", "")]))
@@ -313,6 +330,79 @@ class Spill(unittest.TestCase):
 
     def test_no_amd_counters_means_no_verdict(self):
         self.assertIsNone(spilled_mib([]))
+
+
+class GttGrowth(unittest.TestCase):
+    # With --load-mode none the CPU experts sit in ~6.2 GiB of pinned GTT from
+    # startup, so a spill shows as GTT growing during the replay, not as GTT use.
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.set_mib(vram=7600, gtt=7200)
+
+    def set_mib(self, vram, gtt):
+        for key, mib in (("vram", vram), ("gtt", gtt)):
+            Path(self.dir.name, f"mem_info_{key}_used").write_text(f"{mib * 2**20}\n")
+
+    def sampler(self):
+        return MemSampler(self.dir.name, lambda: None, interval=3600)
+
+    def test_growth_is_the_peak_after_startup_over_the_startup_level(self):
+        with self.sampler() as mem:
+            mem.mark_startup()
+            self.set_mib(vram=7700, gtt=7900)
+        self.assertEqual((mem.gtt_startup, mem.gtt_growth), (7200, 700))
+
+    def test_gtt_used_while_loading_is_not_growth(self):
+        self.set_mib(vram=500, gtt=9000)  # model upload staging, before /health
+        with self.sampler() as mem:
+            self.set_mib(vram=7600, gtt=7200)
+            mem.mark_startup()
+        self.assertEqual((mem.gtt_startup, mem.gtt_growth), (7200, 0))
+
+    def test_a_failing_last_sample_keeps_what_was_measured(self):
+        with self.sampler() as mem:
+            mem.mark_startup()
+            self.set_mib(vram=7700, gtt=7900)
+            mem.mark_startup()
+            Path(self.dir.name, "mem_info_gtt_used").unlink()
+        self.assertEqual((mem.gtt_startup, mem.gtt_growth), (7900, 0))
+
+    def test_no_startup_mark_means_no_growth_verdict(self):
+        with self.sampler() as mem:
+            pass
+        self.assertIsNone(mem.gtt_growth)
+
+
+class SpillVerdict(unittest.TestCase):
+    def test_requested_vram_living_in_gtt_is_a_spill(self):
+        self.assertTrue(is_spill(spilled=692.0, gtt_growth=0.0))
+
+    def test_gtt_growth_with_no_fdinfo_gap_is_requested_gtt_not_a_spill(self):
+        # #15: every config, fitting or not, grew GTT by ~594 MiB over the
+        # Phase 0 replay with a 0 MiB fdinfo gap: buffers asked for in GTT.
+        self.assertFalse(is_spill(spilled=0.0, gtt_growth=594.0))
+
+    def test_gtt_growth_is_the_fallback_when_fdinfo_is_missing(self):
+        self.assertTrue(is_spill(spilled=None, gtt_growth=700.0))
+
+    def test_small_jitter_is_not_a_spill(self):
+        # configs that fit grew GTT by 2-4 MiB over a 16k-token prefill (#15)
+        self.assertFalse(is_spill(spilled=4.0, gtt_growth=10.0))
+
+    def test_a_marginal_spill_grows_gtt_by_tens_of_mib(self):
+        # f16 KV, ub 1024, --n-cpu-moe 12: 32 MiB fdinfo gap, GTT +35 MiB (#15)
+        self.assertTrue(is_spill(spilled=None, gtt_growth=35.0))
+
+    def test_nothing_measured_is_not_a_spill(self):
+        self.assertFalse(is_spill(spilled=None, gtt_growth=None))
+
+    def test_reasons_name_the_signal_that_decided(self):
+        self.assertEqual(spill_reasons(spilled=692.4, gtt_growth=19.0),
+                         ["692 MiB of VRAM buffers placed in GTT"])
+        self.assertEqual(spill_reasons(spilled=None, gtt_growth=700.0),
+                         ["GTT grew 700 MiB during the replay (no fdinfo to tell why)"])
+        self.assertEqual(spill_reasons(spilled=4.0, gtt_growth=None), [])
 
 
 if __name__ == "__main__":

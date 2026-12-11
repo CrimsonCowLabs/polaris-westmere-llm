@@ -132,6 +132,32 @@ def summarize(rows):
 # (At 64k context --n-cpu-moe 12 shows a 692 MiB gap; --n-cpu-moe 14 shows 0.)
 SPILL_TOLERANCE_MIB = 16
 
+# With --load-mode none the CPU experts live in a ~6.2 GiB pinned Vulkan_Host
+# buffer that amdgpu counts as GTT from startup, so GTT use is large by design,
+# and the server keeps allocating GTT it asks for: over the Phase 0 replay every
+# config, fitting or not, grew GTT by ~594 MiB with a 0 MiB fdinfo gap (#15).
+# So GTT growth only decides when fdinfo is missing. Over a 16k-token prefill
+# without that, fitting configs grew 2-4 MiB and a marginal spill 35 MiB.
+GTT_GROWTH_TOLERANCE_MIB = 16
+
+
+def spill_reasons(spilled, gtt_growth):
+    """Why a config counts as spilling (empty if it doesn't). `spilled` is the
+    fdinfo gap and decides when measured; GTT growth since startup is the
+    fallback without fdinfo. MiB, None when unmeasured."""
+    if spilled is not None:
+        return ([f"{spilled:.0f} MiB of VRAM buffers placed in GTT"]
+                if spilled > SPILL_TOLERANCE_MIB else [])
+    if gtt_growth is not None and gtt_growth > GTT_GROWTH_TOLERANCE_MIB:
+        return [f"GTT grew {gtt_growth:.0f} MiB during the replay (no fdinfo to tell why)"]
+    return []
+
+
+def is_spill(spilled, gtt_growth):
+    """Spill verdict (see spill_reasons)."""
+    return bool(spill_reasons(spilled, gtt_growth))
+
+
 _FDINFO_KEYS = {"drm-client-id": "client", "drm-memory-vram": "vram",
                 "drm-memory-gtt": "gtt", "amd-requested-vram": "requested_vram",
                 "amd-requested-gtt": "requested_gtt"}
@@ -210,11 +236,11 @@ def render_table(results):
     """Markdown comparison table (pasteable into an issue), one row per config,
     then each config's full LLAMA_ARGS and a loud warning for every spill."""
     out = ["| Config | TTFT median | p90 | max | total | cached "
-           "| peak VRAM | peak GTT | decode |",
-           "|---|--:|--:|--:|--:|--:|--:|--:|--:|"]
+           "| peak VRAM | peak GTT | GTT growth | decode |",
+           "|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
     for r in results:
         if r.get("error"):
-            out.append(f"| {r['name']} | failed" + " | –" * 7 + " |")
+            out.append(f"| {r['name']} | failed" + " | –" * 8 + " |")
             continue
         s, m = r["summary"], r["mem"]
         cached = s["cached_share"] * 100 if s["cached_share"] is not None else None
@@ -224,6 +250,7 @@ def render_table(results):
             _cell(s["ttft_p90"], ".1f", " s"), _cell(s["ttft_max"], ".1f", " s"),
             _cell(s["ttft_total"], ".0f", " s"), _cell(cached, ".1f", "%"),
             _cell(m["vram_peak_mib"], ".0f", " MiB"), gtt,
+            _cell(m.get("gtt_growth_mib"), "+.0f", " MiB"),
             _cell(r["decode"], ".2f", " tok/s")]) + " |")
     out.append("")
     for r in results:
@@ -233,9 +260,10 @@ def render_table(results):
         if r.get("error"):
             out += ["", f"> `{r['name']}` failed: {r['error']}"]
         elif r["mem"]["spill"]:
+            m = r["mem"]
+            why = spill_reasons(m.get("spilled_mib"), m.get("gtt_growth_mib"))
             out += ["", f"> **WARNING: `{r['name']}` spilled VRAM into GTT "
-                        f"({r['mem']['spilled_mib']:.0f} MiB of VRAM buffers placed in GTT). "
-                        f"Prefill is 6–7× slower "
+                        f"({'; '.join(why) or 'flagged by the run'}). Prefill is 6–7× slower "
                         f"when it spills, so this config does not fit.**"]
     return "\n".join(out) + "\n"
 
@@ -351,24 +379,49 @@ def read_client_fdinfo(pid):
 
 class MemSampler:
     """Background thread tracking device-wide peak VRAM and GTT use (MiB, from
-    amdgpu sysfs) and the peak spill of the server process (from its fdinfo)."""
+    amdgpu sysfs) and the peak spill of the server process (from its fdinfo).
+
+    mark_startup() records the GTT level once the server is up; gtt_growth is
+    then how far GTT rose above it (None without a mark). A final sample is
+    taken on exit."""
 
     def __init__(self, devdir, pid_fn, interval=0.5):
         self.devdir, self.pid_fn, self.interval = devdir, pid_fn, interval
         self.vram_peak = self.gtt_peak = self.spill_peak = None
+        self.gtt_startup = self._gtt_after_mark = None
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _sample(self):
-        if self.devdir is not None:
-            vram, gtt = (int(Path(self.devdir, f"mem_info_{k}_used").read_text()) / 2**20
-                         for k in ("vram", "gtt"))
-            self.vram_peak = max(self.vram_peak or 0, vram)
-            self.gtt_peak = max(self.gtt_peak or 0, gtt)
-        pid = self.pid_fn()
-        spilled = spilled_mib(read_client_fdinfo(pid)) if pid else None
-        if spilled is not None:
-            self.spill_peak = max(self.spill_peak or 0, spilled)
+        with self._lock:
+            gtt = None
+            if self.devdir is not None:
+                vram, gtt = (int(Path(self.devdir, f"mem_info_{k}_used").read_text()) / 2**20
+                             for k in ("vram", "gtt"))
+                self.vram_peak = max(self.vram_peak or 0, vram)
+                self.gtt_peak = max(self.gtt_peak or 0, gtt)
+                if self.gtt_startup is not None:
+                    self._gtt_after_mark = max(self._gtt_after_mark or 0, gtt)
+            pid = self.pid_fn()
+            spilled = spilled_mib(read_client_fdinfo(pid)) if pid else None
+            if spilled is not None:
+                self.spill_peak = max(self.spill_peak or 0, spilled)
+            return gtt
+
+    def mark_startup(self):
+        """Take the current GTT use as the level the replay must not grow past."""
+        with self._lock:
+            self.gtt_startup = self._gtt_after_mark = None
+        gtt = self._sample()
+        with self._lock:
+            self.gtt_startup = self._gtt_after_mark = gtt
+
+    @property
+    def gtt_growth(self):
+        if self.gtt_startup is None:
+            return None
+        return max(0, self._gtt_after_mark - self.gtt_startup)
 
     def _run(self):
         while not self._stop.is_set():
@@ -382,6 +435,10 @@ class MemSampler:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join()
+        try:
+            self._sample()
+        except Exception:  # keep what was measured, and the with-block's own error
+            pass
 
 
 def replay_session(server, recs, out_path, max_tokens, label):
@@ -403,6 +460,8 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
     service.restart()  # also empties the prompt cache
     with MemSampler(devdir, service.main_pid) as mem:
         service.wait_healthy()
+        time.sleep(2)  # let load-time staging buffers go before taking the GTT level
+        mem.mark_startup()
         server = service.server_url()
         rows = replay_session(server, recs, out_dir / f"replay-{name}.jsonl",
                               a.max_tokens, "capped")
@@ -411,17 +470,20 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
             decode = summarize(replay_session(
                 server, recs[:a.decode_requests or None],
                 out_dir / f"decode-{name}.jsonl", None, "uncapped"))["decode_median"]
-    spill = mem.spill_peak is not None and mem.spill_peak > SPILL_TOLERANCE_MIB
+    spill = is_spill(mem.spill_peak, mem.gtt_growth)
     if mem.spill_peak is None:
         print(f"  {name}: no amdgpu fdinfo for the server process; spill not checked",
               file=sys.stderr, flush=True)
     if spill:
-        print(f"\n!!!!! WARNING: {name} SPILLED VRAM INTO GTT ({mem.spill_peak:.0f} MiB). "
+        print(f"\n!!!!! WARNING: {name} SPILLED VRAM INTO GTT (fdinfo gap "
+              f"{_cell(mem.spill_peak, '.0f', ' MiB')}, GTT growth "
+              f"{_cell(mem.gtt_growth, '.0f', ' MiB')}). "
               f"Prefill is 6-7x slower; this config does not fit. !!!!!\n",
               file=sys.stderr, flush=True)
     return {"name": name, "args": args, "env": list(env), "summary": summarize(rows),
             "decode": decode,
             "mem": {"vram_peak_mib": mem.vram_peak, "gtt_peak_mib": mem.gtt_peak,
+                    "gtt_startup_mib": mem.gtt_startup, "gtt_growth_mib": mem.gtt_growth,
                     "spilled_mib": mem.spill_peak, "spill": spill}}
 
 
