@@ -2,6 +2,8 @@
 then the warm turns (prompt reused a cached prefix), then the first agent turn's TTFT against its own prefill time (how long it
 waited for the server, e.g. behind OpenCode's title request), then every request
 that rewrote the conversation instead of appending to it (context compaction).
+Everything after the table counts only requests that completed
+(recproxy.completed()); the summary line says how many it left out and why.
 
     python3 tools/session_report.py bench-results/sessions/phase0-baseline.jsonl
 """
@@ -27,6 +29,44 @@ def rows(path):
                 "tg_n": t.get("predicted_n"),
                 "tg_tps": t.get("predicted_per_second"),
             }
+
+
+def median(xs):
+    """Median of xs, or None if xs is empty."""
+    return statistics.median(xs) if xs else None
+
+
+# Why a request did not complete (recproxy.completed() is False): its label in
+# the summary line, singular and plural, in the order the summary lists them.
+EXCLUDED = {"http_error": ("HTTP error", "HTTP errors"),
+            "client_aborted": ("client abort", "client aborts"),
+            "upstream_failed": ("upstream failure", "upstream failures"),
+            "other": ("incomplete", "incomplete")}
+
+
+def exclusion(rec):
+    """Why recproxy.completed() rejects rec: an HTTP error status, the client
+    hanging up mid-stream, or the upstream failing mid-stream ("other" for a
+    reason recproxy may add later)."""
+    if rec.get("status", 200) != 200:
+        return "http_error"
+    if rec.get("client_aborted"):
+        return "client_aborted"
+    if rec.get("upstream_failed"):
+        return "upstream_failed"
+    return "other"
+
+
+def excluded_note(records):
+    """The summary's note on the records that did not complete, e.g.
+    ' (3 excluded: 1 HTTP error, 1 client abort, 1 upstream failure)';
+    empty if every one did."""
+    reasons = [exclusion(r) for r in records if not completed(r)]
+    if not reasons:
+        return ""
+    counts = ", ".join(f"{n} {EXCLUDED[k][n > 1]}"
+                       for k in EXCLUDED if (n := reasons.count(k)))
+    return f" ({len(reasons)} excluded: {counts})"
 
 
 def first_turn(records):
@@ -69,28 +109,30 @@ def warm_turns(rows):
     pps = [r["pp_tps"] for r in warm if r["pp_tps"] is not None]
     return {
         "requests": len(warm),
-        "ttft_median": statistics.median(ttfts) if ttfts else None,
+        "ttft_median": median(ttfts),
         "ttft_total": sum(ttfts) if ttfts else None,
-        "new_median": statistics.median(new) if new else None,
-        "pp_tps_median": statistics.median(pps) if pps else None,
+        "new_median": median(new),
+        "pp_tps_median": median(pps),
     }
 
 
 def history_rewrites(records):
-    """Agent requests whose messages don't start with the previous agent
+    """Agent requests whose messages don't start with the last completed agent
     request's messages, i.e. the client rewrote history (OpenCode's context
     compaction replaces earlier turns with a summary) instead of appending.
 
     Agent requests are the ones carrying `tools`. Side requests without tools
     (OpenCode's title and compaction-summary requests, each with its own
     system prompt) are skipped, so the conversation is compared across them.
+    So are requests that did not complete (recproxy.completed()): an
+    interrupted turn the client resends is neither flagged nor compared against.
     One entry per rewrite: its 1-based index, how many leading messages it
-    shares with the previous agent request, and how many that request had.
+    shares with that earlier agent request, and how many that request had.
     """
     out, prev = [], None
     for i, rec in enumerate(records, 1):
         request = rec.get("request")
-        if not isinstance(request, dict) or not request.get("tools"):
+        if not isinstance(request, dict) or not request.get("tools") or not completed(rec):
             continue
         cur = request.get("messages") or []
         if prev is not None:
@@ -114,21 +156,21 @@ def main(path):
         records = [json.loads(line) for line in f]
     ft = first_turn(records)
     rs = list(rows(path))
+    done = [r for r, rec in zip(rs, records) if completed(rec)]
     print("| # | TTFT s | cached | new prompt | prefill t/s | gen tok | decode t/s |")
     print("|--:|--:|--:|--:|--:|--:|--:|")
     for i, r in enumerate(rs, 1):
         print(f"| {i} | {fmt(r['ttft_s'], '.1f')} | {fmt(r['cache_n'], 'd')} | "
               f"{fmt(r['prompt_n'], 'd')} | {fmt(r['pp_tps'], '.0f')} | "
               f"{fmt(r['tg_n'], 'd')} | {fmt(r['tg_tps'], '.2f')} |")
-    ttfts = [r["ttft_s"] for r in rs if r["ttft_s"]]
-    tgs = [r["tg_tps"] for r in rs if r["tg_tps"]]
-    def median(xs):
-        return statistics.median(xs) if xs else None
-    print(f"\nrequests {len(rs)} · TTFT median {fmt(median(ttfts), '.1f')} s, "
+    ttfts = [r["ttft_s"] for r in done if r["ttft_s"] is not None]
+    tgs = [r["tg_tps"] for r in done if r["tg_tps"]]
+    print(f"\nrequests {len(done)}{excluded_note(records)} · "
+          f"TTFT median {fmt(median(ttfts), '.1f')} s, "
           f"max {fmt(max(ttfts, default=None), '.1f')} s, "
           f"total {fmt(sum(ttfts) if ttfts else None, '.0f')} s · "
           f"decode median {fmt(median(tgs), '.2f')} tok/s")
-    warm = warm_turns(rs)
+    warm = warm_turns(done)
     if warm is not None:
         print(f"\nwarm turns {warm['requests']}: TTFT median {fmt(warm['ttft_median'], '.1f')} s, "
               f"total {fmt(warm['ttft_total'], '.1f')} s · "

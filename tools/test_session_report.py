@@ -101,6 +101,31 @@ class HistoryRewrites(unittest.TestCase):
         self.assertEqual(history_rewrites([title, first, before, summarize, compacted]),
                          [{"index": 5, "shared": 1, "previous": 4}])
 
+    def test_an_aborted_turn_resent_with_the_same_history_is_not_a_rewrite(self):
+        # The agent turn went out with a partial assistant reply appended by the
+        # client, the client hung up, then resent from the last good history.
+        first = turn(SYS, ("user", "add --since"))
+        interrupted = dict(turn(SYS, ("user", "add --since"), ("assistant", "ok"),
+                                ("tool", "ran")), status=200, client_aborted=True)
+        resent = turn(SYS, ("user", "add --since"), ("assistant", "ok, retrying"))
+        self.assertEqual(history_rewrites([first, interrupted, resent]), [])
+
+    def test_a_request_that_did_not_complete_is_never_a_rewrite(self):
+        before = turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran"))
+        for extra in ({"status": 500}, {"status": 200, "client_aborted": True},
+                      {"status": 200, "upstream_failed": True}):
+            with self.subTest(**extra):
+                broken = dict(turn(SYS, ("user", "Summary"), ("user", "continue")), **extra)
+                self.assertEqual(history_rewrites([before, broken]), [])
+
+    def test_a_compaction_after_an_aborted_turn_is_measured_against_the_last_completed_one(self):
+        before = turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran"))
+        aborted = dict(turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran"),
+                            ("assistant", "partial")), status=200, client_aborted=True)
+        compacted = turn(SYS, ("user", "Summary: added --since"), ("user", "continue"))
+        self.assertEqual(history_rewrites([before, aborted, compacted]),
+                         [{"index": 3, "shared": 1, "previous": 4}])
+
 
 def row(ttft_s, cache_n, prompt_n, pp_tps):
     return {"ttft_s": ttft_s, "cache_n": cache_n, "prompt_n": prompt_n, "pp_tps": pp_tps,
@@ -124,6 +149,13 @@ class WarmTurns(unittest.TestCase):
 
     def test_none_without_warm_turns(self):
         self.assertIsNone(warm_turns([row(128.6, 0, 11625, 176)]))
+
+
+def warm_rec(ttft_ms, cache_n, prompt_n, pps):
+    r = rec(ttft_ms, 1000.0)
+    r["metrics"]["server_timings"].update(cache_n=cache_n, prompt_n=prompt_n,
+                                          prompt_per_second=pps)
+    return r
 
 
 class Report(unittest.TestCase):
@@ -151,14 +183,26 @@ class Report(unittest.TestCase):
         self.assertIn("\nhistory rewrites: none\n",
                       self.report([turn(SYS), turn(SYS, ("user", "hi"))]))
 
+    def test_an_aborted_turn_that_is_resent_is_not_a_history_rewrite(self):
+        first = turn(SYS, ("user", "add --since"))
+        aborted = dict(turn(SYS, ("user", "add --since"), ("assistant", "partial")),
+                       status=200, client_aborted=True)
+        resent = turn(SYS, ("user", "add --since"))
+        self.assertIn("\nhistory rewrites: none\n", self.report([first, aborted, resent]))
+
     def test_summarizes_the_warm_turns(self):
-        def warm(ttft_ms, cache_n, prompt_n, pps):
-            r = rec(ttft_ms, 1000.0)
-            r["metrics"]["server_timings"].update(cache_n=cache_n, prompt_n=prompt_n,
-                                                  prompt_per_second=pps)
-            return r
-        out = self.report([warm(128623.0, 0, 11625, 176.0), warm(5900.0, 17530, 125, 26.0),
-                           warm(5600.0, 17669, 120, 25.0)])
+        out = self.report([warm_rec(128623.0, 0, 11625, 176.0),
+                           warm_rec(5900.0, 17530, 125, 26.0),
+                           warm_rec(5600.0, 17669, 120, 25.0)])
+        self.assertIn("\nwarm turns 2: TTFT median 5.8 s, total 11.5 s · "
+                      "new tokens median 122 · prefill median 25.5 t/s\n", out)
+
+    def test_warm_turns_leave_out_requests_that_did_not_complete(self):
+        failed = dict(warm_rec(1000.0, 17000, 50, 99.0), status=500)
+        aborted = dict(warm_rec(2000.0, 17100, 60, 98.0), status=200, client_aborted=True)
+        out = self.report([warm_rec(128623.0, 0, 11625, 176.0),
+                           warm_rec(5900.0, 17530, 125, 26.0), failed, aborted,
+                           warm_rec(5600.0, 17669, 120, 25.0)])
         self.assertIn("\nwarm turns 2: TTFT median 5.8 s, total 11.5 s · "
                       "new tokens median 122 · prefill median 25.5 t/s\n", out)
 
@@ -172,14 +216,35 @@ class Report(unittest.TestCase):
             del r["metrics"]["server_timings"]["predicted_per_second"]
             return r
         out = self.report([no_decode(5000.0), no_decode(None, status=500)])
-        self.assertIn("\nrequests 2 · TTFT median 5.0 s, max 5.0 s, total 5 s · "
+        self.assertIn("\nrequests 1 (1 excluded: 1 HTTP error) · TTFT median 5.0 s, "
+                      "max 5.0 s, total 5 s · "
                       "decode median - tok/s\n", out)
+
+    def test_summary_leaves_out_requests_that_did_not_complete_and_says_why(self):
+        ok = rec(5000.0, 1000.0)
+        failed = dict(rec(1000.0, 1000.0), status=500)
+        aborted = dict(rec(2000.0, 1000.0), status=200, client_aborted=True)
+        cut = dict(rec(3000.0, 1000.0), status=200, upstream_failed=True)
+        out = self.report([ok, failed, aborted, cut, rec(7000.0, 1000.0)])
+        self.assertIn("\nrequests 2 (3 excluded: 1 HTTP error, 1 client abort, "
+                      "1 upstream failure) · TTFT median 6.0 s, max 7.0 s, total 12 s · "
+                      "decode median 4.50 tok/s\n", out)
+
+    def test_summary_of_a_session_where_every_request_completed_is_unchanged(self):
+        out = self.report([rec(5000.0, 1000.0), rec(7000.0, 1000.0)])
+        self.assertIn("\nrequests 2 · TTFT median 6.0 s, max 7.0 s, total 12 s · "
+                      "decode median 4.50 tok/s\n", out)
+
+    def test_a_ttft_of_zero_counts_in_the_ttft_stats(self):
+        out = self.report([rec(0.0, 0.0), rec(4000.0, 1000.0), rec(5000.0, 1000.0)])
+        self.assertIn("\nrequests 3 · TTFT median 4.0 s, max 5.0 s, total 9 s · ", out)
 
     def test_a_session_where_every_request_failed_still_reports(self):
         failed = {"path": "/v1/chat/completions", "status": 500,
                   "request": {"messages": []}, "metrics": {}}
         out = self.report([failed, failed])
-        self.assertIn("\nrequests 2 · TTFT median - s, max - s, total - s · "
+        self.assertIn("\nrequests 0 (2 excluded: 2 HTTP errors) · TTFT median - s, "
+                      "max - s, total - s · "
                       "decode median - tok/s\n", out)
         self.assertIn("\nhistory rewrites: none\n", out)
 
