@@ -1,8 +1,8 @@
 import unittest
 
-from config_ab import (apply_overrides, env_value, failed_result, parse_config,
+from config_ab import (apply_overrides, config_env_text, env_by_config, env_value, failed_result, parse_config,
                        parse_fdinfo, render_table, restoring, spilled_mib, summarize,
-                       with_env_value)
+                       parse_config_env, with_env_line, with_env_value)
 
 ENV = """# /etc/default/llama-server: host-local
 LLAMA_HOST=10.0.0.5            # this host's address
@@ -25,6 +25,34 @@ class EnvFile(unittest.TestCase):
         out = with_env_value(ENV, "LLAMA_ARGS", "-a x --swa-full")
         self.assertEqual(out, ENV.replace(
             "-a gpt-oss-20b -c 65536 --n-cpu-moe 14 --metrics", "-a x --swa-full"))
+
+
+    def test_env_line_replaces_an_existing_key(self):
+        out = with_env_line(ENV, "LLAMA_PORT", "9090")
+        self.assertEqual(out, ENV.replace("LLAMA_PORT=8080", "LLAMA_PORT=9090"))
+
+    def test_env_line_is_appended_when_the_key_is_new(self):
+        self.assertEqual(with_env_line(ENV, "GGML_OP_OFFLOAD_MIN_BATCH", "4"),
+                         ENV + "GGML_OP_OFFLOAD_MIN_BATCH=4\n")
+
+    def test_env_line_refuses_a_key_set_twice(self):
+        # systemd applies the last assignment; replacing the first would be a no-op.
+        with self.assertRaises(ValueError):
+            with_env_line("K=32\nA=1\nK=4\n", "K", "1")
+
+    def test_env_line_appended_after_a_last_line_without_newline(self):
+        self.assertEqual(with_env_line("A=1", "B", "2"), "A=1\nB=2\n")
+
+    def test_config_env_text_sets_args_then_each_extra_line(self):
+        out = config_env_text(ENV, "-t 6", [("LLAMA_PORT", "9090"),
+                                            ("GGML_OP_OFFLOAD_MIN_BATCH", "4")])
+        self.assertEqual(out, ENV.replace("LLAMA_PORT=8080", "LLAMA_PORT=9090")
+                         .replace("-a gpt-oss-20b -c 65536 --n-cpu-moe 14 --metrics", "-t 6")
+                         + "GGML_OP_OFFLOAD_MIN_BATCH=4\n")
+
+    def test_config_env_text_without_extras_only_changes_args(self):
+        self.assertEqual(config_env_text(ENV, "-t 6", []),
+                         with_env_value(ENV, "LLAMA_ARGS", "-t 6"))
 
 
 BASE = "-a gpt-oss-20b -c 65536 -ngl 99 --n-cpu-moe 14 -t 12 --metrics"
@@ -51,6 +79,28 @@ class Configs(unittest.TestCase):
         for bad in ("--n-cpu-moe 12", "=--swa-full", "a b=--x"):
             with self.assertRaises(ValueError):
                 parse_config(bad)
+
+    def test_config_env_spec_is_name_equals_key_equals_value(self):
+        self.assertEqual(parse_config_env("t12-min4=GGML_OP_OFFLOAD_MIN_BATCH=4"),
+                         ("t12-min4", "GGML_OP_OFFLOAD_MIN_BATCH", "4"))
+        self.assertEqual(parse_config_env("a=X=b=c"), ("a", "X", "b=c"))
+        self.assertEqual(parse_config_env("a=EMPTY="), ("a", "EMPTY", ""))
+
+    def test_config_env_spec_rejects_bad_names_keys_and_llama_args(self):
+        for bad in ("noequals", "a=novalue", "=K=1", "a b=K=1", "a=1K=1", "a=K-X=1",
+                    "a=LLAMA_ARGS=-t 6", "a=K=1\nLLAMA_ARGS=x", "a=K=4\r", "a=K=4 ",
+                    "a=K='{\"x\":1}'", 'a=K="4"', "a=K=a\\b"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_config_env(bad)
+
+    def test_env_lines_are_grouped_per_config_in_order(self):
+        self.assertEqual(env_by_config(["a", "b", "c"], [("b", "K", "1"), ("a", "J", "2"),
+                                                         ("b", "L", "3")]),
+                         {"a": [("J", "2")], "b": [("K", "1"), ("L", "3")], "c": []})
+
+    def test_env_line_for_an_unknown_config_is_an_error(self):
+        with self.assertRaises(ValueError):
+            env_by_config(["a"], [("typo", "K", "1")])
 
 
 def row(ttft_s=None, cache_n=None, prompt_n=None, tg_tps=None):
@@ -204,6 +254,14 @@ class Table(unittest.TestCase):
                                                           "llama-server not healthy")])
         self.assertIn("| n10 | failed | – | – | – | – | – | – | – |", md)
         self.assertIn("> `n10` failed: llama-server not healthy", md)
+
+    def test_extra_env_lines_are_listed_with_the_args(self):
+        r = result("min4", "-t 12")
+        r["env"] = [("GGML_OP_OFFLOAD_MIN_BATCH", "4"), ("X", "y z")]
+        md = render_table([r, result("plain", "-t 6")])
+        self.assertIn("- `min4`: `-t 12` with env `GGML_OP_OFFLOAD_MIN_BATCH=4`, `X=y z`",
+                      md.splitlines())
+        self.assertIn("- `plain`: `-t 6`", md.splitlines())
 
     def test_no_warning_without_spill(self):
         self.assertNotIn("WARNING", render_table([result("a", "")]))

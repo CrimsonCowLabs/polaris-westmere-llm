@@ -8,7 +8,9 @@ the service restarted at the end, on success, failure, Ctrl-C or SIGTERM.
 Run on the llama-server host as a user with passwordless sudo.
 
 A config is NAME=OVERRIDES: flags that replace (or are appended to) the
-current LLAMA_ARGS. An empty override is the current config.
+current LLAMA_ARGS. An empty override is the current config. A config can
+also set other env-file lines (e.g. GGML_OP_OFFLOAD_MIN_BATCH) with
+--config-env NAME=KEY=VALUE; they are replaced, or appended if absent.
 
     python3 tools/config_ab.py --session bench-results/sessions/phase0-baseline.jsonl \\
         --config 'swa-checkpoints=' --config 'swa-full=--n-cpu-moe 18 --swa-full'
@@ -48,6 +50,27 @@ def with_env_value(text, key, value):
     if not pat.search(text):
         raise KeyError(key)
     return pat.sub(lambda _: f"{key}={value}", text, count=1)
+
+
+def with_env_line(text, key, value):
+    """`text` with KEY=value: the existing KEY= line replaced, else appended.
+    A key set more than once is refused: systemd applies the last assignment."""
+    if len(re.findall(rf"^{re.escape(key)}=", text, re.M)) > 1:
+        raise ValueError(f"{key} is set more than once in the env file")
+    try:
+        return with_env_value(text, key, value)
+    except KeyError:
+        sep = "" if not text or text.endswith("\n") else "\n"
+        return f"{text}{sep}{key}={value}\n"
+
+
+def config_env_text(original, args, env):
+    """The env file for one config: LLAMA_ARGS=args, then each (key, value) in
+    `env` set (replaced, or appended if the original lacks it)."""
+    text = with_env_value(original, "LLAMA_ARGS", args)
+    for key, value in env:
+        text = with_env_line(text, key, value)
+    return text
 
 
 def _is_flag(tok):
@@ -178,9 +201,9 @@ def _cell(v, spec, unit=""):
     return f"{format(v, spec)}{unit}" if v is not None else "–"
 
 
-def failed_result(name, args, error):
+def failed_result(name, args, error, env=()):
     """Result entry for a config that couldn't be measured."""
-    return {"name": name, "args": args, "error": error}
+    return {"name": name, "args": args, "env": list(env), "error": error}
 
 
 def render_table(results):
@@ -203,7 +226,9 @@ def render_table(results):
             _cell(m["vram_peak_mib"], ".0f", " MiB"), gtt,
             _cell(r["decode"], ".2f", " tok/s")]) + " |")
     out.append("")
-    out += [f"- `{r['name']}`: `{r['args']}`" for r in results]
+    for r in results:
+        env = ", ".join(f"`{k}={v}`" for k, v in r.get("env", []))
+        out.append(f"- `{r['name']}`: `{r['args']}`" + (f" with env {env}" if env else ""))
     for r in results:
         if r.get("error"):
             out += ["", f"> `{r['name']}` failed: {r['error']}"]
@@ -221,6 +246,33 @@ def parse_config(spec):
     if not sep or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name):
         raise ValueError(f"config must be NAME=OVERRIDES with a file-safe NAME: {spec!r}")
     return name, overrides.strip()
+
+
+def parse_config_env(spec):
+    """`name=KEY=VALUE` -> (name, key, value): an extra env-file line for one
+    config (e.g. GGML_OP_OFFLOAD_MIN_BATCH=4). LLAMA_ARGS is set by --config.
+    Values systemd's EnvironmentFile parser would rewrite (quotes, backslashes,
+    line breaks, trailing whitespace) are refused, so the recorded value is the
+    one the server sees."""
+    name, _, rest = spec.partition("=")
+    key, sep, value = rest.partition("=")
+    if (not sep or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key == "LLAMA_ARGS"
+            or re.search(r"[\"'\\\r\n]|\s$", value)):
+        raise ValueError(f"config env must be NAME=KEY=VALUE (KEY not LLAMA_ARGS; no quotes, "
+                         f"backslashes or trailing whitespace in VALUE): {spec!r}")
+    return name, key, value
+
+
+def env_by_config(names, envs):
+    """{config name: [(key, value), ...]} from parse_config_env() results, in
+    command-line order. An entry naming no config is an error (a typo)."""
+    out = {n: [] for n in names}
+    for name, key, value in envs:
+        if name not in out:
+            raise ValueError(f"--config-env names no --config: {name!r}")
+        out[name].append((key, value))
+    return out
 
 
 # --- host side: systemd unit, GPU memory, replay ------------------------------
@@ -344,9 +396,10 @@ def replay_session(server, recs, out_path, max_tokens, label):
     return list(report_rows(out_path))
 
 
-def run_config(service, devdir, original_env, name, args, recs, out_dir, a):
-    print(f"== {name}: {args}", file=sys.stderr, flush=True)
-    service.write_env(with_env_value(original_env, "LLAMA_ARGS", args))
+def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a):
+    print(f"== {name}: {args}" + "".join(f" {k}={v}" for k, v in env),
+          file=sys.stderr, flush=True)
+    service.write_env(config_env_text(original_env, args, env))
     service.restart()  # also empties the prompt cache
     with MemSampler(devdir, service.main_pid) as mem:
         service.wait_healthy()
@@ -366,7 +419,8 @@ def run_config(service, devdir, original_env, name, args, recs, out_dir, a):
         print(f"\n!!!!! WARNING: {name} SPILLED VRAM INTO GTT ({mem.spill_peak:.0f} MiB). "
               f"Prefill is 6-7x slower; this config does not fit. !!!!!\n",
               file=sys.stderr, flush=True)
-    return {"name": name, "args": args, "summary": summarize(rows), "decode": decode,
+    return {"name": name, "args": args, "env": list(env), "summary": summarize(rows),
+            "decode": decode,
             "mem": {"vram_peak_mib": mem.vram_peak, "gtt_peak_mib": mem.gtt_peak,
                     "spilled_mib": mem.spill_peak, "spill": spill}}
 
@@ -380,6 +434,10 @@ def main(argv=None):
     ap.add_argument("--session", required=True, help="recorded session JSONL")
     ap.add_argument("--config", action="append", required=True, type=parse_config,
                     metavar="NAME=OVERRIDES", help="repeat once per config")
+    ap.add_argument("--config-env", action="append", default=[], type=parse_config_env,
+                    metavar="NAME=KEY=VALUE",
+                    help="extra env-file line for config NAME (set, or appended); repeatable. "
+                         "It can't unset a key: to measure a default, set it explicitly")
     ap.add_argument("--out", default="bench-results/config-ab",
                     help="directory for per-config replays and comparison.md")
     ap.add_argument("--max-tokens", type=int, default=8,
@@ -396,6 +454,10 @@ def main(argv=None):
     names = [n for n, _ in a.config]
     if len(set(names)) != len(names):
         ap.error("config names must be unique")
+    try:
+        envs = env_by_config(names, a.config_env)
+    except ValueError as e:
+        ap.error(str(e))
     with open(a.session) as f:
         recs = [json.loads(l) for l in f if l.strip()]
     out_dir = Path(a.out)
@@ -413,10 +475,10 @@ def main(argv=None):
             args = apply_overrides(base, overrides)
             try:
                 results.append(run_config(service, devdir, original, name, args,
-                                          recs, out_dir, a))
+                                          envs[name], recs, out_dir, a))
             except Exception as e:  # e.g. never healthy, HTTP error: try the next config
                 print(f"!! {name} failed: {e}", file=sys.stderr, flush=True)
-                results.append(failed_result(name, args, str(e)))
+                results.append(failed_result(name, args, str(e), envs[name]))
             # Rewritten after every config, so a failed run keeps what it measured.
             md = render_table(results)
             (out_dir / "comparison.md").write_text(md)
