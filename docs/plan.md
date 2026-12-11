@@ -1,6 +1,7 @@
 # Mac Pro 5,1 local LLM — plan
 
-Status: agreed 2026-12-09. Host is installed and reachable (2026-12-10); Phase 0 is next.
+Status: agreed 2026-12-09. Host installed 2026-12-10. Phase 0 is done. Phase 1's config
+is chosen (2026-12-11, #16) and only its live session is left. Phase 2 is next.
 
 ## Goal
 
@@ -143,7 +144,9 @@ Mac's own startup menu is invisible.
     `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh`.
   - `--n-cpu-moe 13 -ub 1024` fits at 61k, but trades **+7% decode (4.57 → 4.88 tok/s) for
     +5% session TTFT (201 → 211 s, cold turn +7 s)**. TTFT comes first, so it's not used.
-    That trade-off is left for #16 to weigh.
+    #16 weighed it on top of the combined config and on both sessions: +2–10% decode, +5%
+    session TTFT, and a cold turn 7 s slower. The decision stands. Revisit after Phase 3 or
+    Phase 7 changes the cost per ubatch.
   - `--n-cpu-moe 12 -ub 512`: +14% decode, +22% session TTFT.
   - Spill check under `--load-mode none`: the amdgpu fdinfo gap (`amd-requested-vram` >
     `drm-memory-vram`). GTT grows ~594 MiB during every replay by request, the fitting
@@ -162,6 +165,22 @@ Mac's own startup menu is invisible.
     q8_0 KV fails both versions.
   - wikitext-2 isn't the gate corpus: gpt-oss scores PPL ~1500 on it at 4k context, and
     even the control's top-1 agreement is only 96%.
+- Phase 1 roll-up (#16, `docs/bench/phase1.md`): **the service config is
+  `deploy/llama-server.env.example` as it stands**, i.e. #10–#15 combined. No setting
+  interferes with another:
+  - a 61k-token prefill completes (peak VRAM 7766 MiB, fdinfo gap 0);
+  - neither replay spills;
+  - the pinned template renders correctly through systemd alongside the other flags;
+  - checkpoints still survive compaction.
+
+  The gains add up as #13 and #14 measured them alone. Replay vs the Phase 0 config:
+
+  | Session | session TTFT | warm-turn median | cold turn |
+  |---|--:|--:|--:|
+  | Phase 0 | −20% | 9.6 → 6.9 s | 67 → 56 s |
+  | compaction | −21% | 8.1 → 5.4 s | 66 → 55 s |
+
+  Decode holds steady with no dips.
 
 **Software architecture**
 - A Rust kernel crate, written with `std::arch` SSSE3/SSE4.1 intrinsics and
@@ -197,10 +216,17 @@ Each phase is gated on benchmarks. Reorder if the data says so.
    - Record an OpenCode session; baseline TTFT and tok/s.
    - Compare with/without `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`, and `--swa-full` vs checkpoints.
    - Optional: model bake-off.
-1. **Configuration wins only**
+1. **Configuration wins only.** Done except for the live session: the config is
+   chosen and A/B'd. Rolled up in #16 (`docs/bench/phase1.md`, "Phase 1 roll-up").
    - Prompt cache, `--cache-ram`.
    - `--n-cpu-moe` split, `-t 12`, `--numa distribute`.
    - Batch/ubatch sizes, KV cache type.
+   - Result: `deploy/llama-server.env.example` + `deploy/opencode.json`. Over a replay of
+     the Phase 0 session it cuts session TTFT 252 → 201 s (−20%), the warm-turn median
+     9.6 → 6.9 s and the cold turn 67 → 56 s, and decode holds at ~4.6 tok/s. The compaction
+     session gives −21%.
+   - Remaining: the live OpenCode session (`docs/bench/phase1-live.md`), then the summary on
+     #2. No step needed code. The follow-ups are linked from #3–#8.
 2. **Infrastructure**
    - Rust crate, C ABI, submodule and patch hooks.
    - Test and bench harness, replay tool.

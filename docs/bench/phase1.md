@@ -487,3 +487,225 @@ Uncapped decode per request: before 4.43 / 4.63 / 4.57, n 13 ub 1024 4.75 / 4.98
   (4.57 → 4.88 tok/s), session TTFT +5% (201 → 211 s), cold turn +7 s.**
 
 `deploy/llama-server.env.example` is unchanged.
+
+## Phase 1 roll-up (#16)
+
+The winners of #10–#15 together, checked for interactions (the VRAM, slot and offload settings
+compete for the same 8 GB), A/B'd against the Phase 0 service config, and then measured live.
+
+### The combined config
+
+`deploy/llama-server.env.example` plus `deploy/opencode.json`, as on `main`:
+
+| Setting | From | Change vs Phase 0 |
+|---|---|---|
+| OpenCode `agent.title.disable` | #10 | the first turn no longer queues behind the title request |
+| `--chat-template-file …/gpt-oss-pinned-date.jinja --chat-template-kwargs '{"current_date":"…"}'` | #11 | the cache survives midnight |
+| default SWA checkpoints, no `--swa-full` | #12 | none |
+| `--load-mode none` + `GGML_OP_OFFLOAD_MIN_BATCH=4` | #13 | pinned CPU experts, offload from batch 4 |
+| `-t 12 -C 0xfff --cpu-strict 1` | #14 | one decode thread pinned per physical core |
+| `--n-cpu-moe 14`, f16 KV, `-ub 2048` | #15 | none (see the n13/ub1024 decision below) |
+
+### Interaction checks
+
+- **Near-full context.** `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh` ran with the combined
+  flags, template included (from a scratch copy of `deploy/`). It prefilled one cold 60 845-token
+  prompt at 103.6 t/s, with peak VRAM 7766 MiB, fdinfo gap 0 and GTT growth 3 MiB. The load
+  breakdown was 5286 + 1590 + 692 MiB, the same as #15's n 14 row. The template flags change
+  nothing about memory.
+- **No spill over either full replay.** The fdinfo gap stayed at 0 MiB for every config in both
+  A/Bs below. Under `--load-mode none`, GTT grew 594 MiB (Phase 0 session) and 393 MiB
+  (compaction session). That is the prompt-cache growth #15 explained, and the n 13 config
+  grew by the same amount.
+- **The template works through systemd with the rest of the flags.** For the A/B the harness
+  wrote the combined `LLAMA_ARGS` into the env file, with the quoted kwargs JSON, and systemd
+  started it. While the service ran it, `tools/template_check.py` rendered its fixture through
+  the service twice: `PASS: identical`, sha256 `55db96f1…`, `Current date: 2026-12-10` on a host
+  whose clock said 2026-12-11. That is the same render as #11's pinned and stock-on-2026-12-10
+  servers. `/props` reports the pinned template, and the standalone server's
+  `example_format` shows the pinned date too.
+- **Cache reuse is unchanged.** Both sessions keep the same cached share (92.6% / 91.2%) under
+  all three configs. Checkpoints still survive compaction with the other flags on: request 12
+  restores 11 277 tokens (TTFT 6.5 s; it was 11.2 s under the Phase 0 config).
+
+### Harness A/B: Phase 0 service config vs combined Phase 1 config
+
+`tools/config_ab.py --decode-pass --decode-requests 3`. A fresh service per config,
+generation capped at 8 tokens for TTFT, then an uncapped pass on the first 3 requests for
+decode.
+- `phase0` is the host's live Phase 0 `LLAMA_ARGS`, with no offload env line.
+- `phase1` is the example's `LLAMA_ARGS` with the template path pointing at the scratch copy,
+  plus `--config-env phase1=GGML_OP_OFFLOAD_MIN_BATCH=4`.
+- `n13/ub1024` is `phase1` with `--n-cpu-moe 13 -ub 1024`.
+
+"Warm" and "cold" come from `tools/session_report.py` on each capped replay. Warm turns are the
+requests with `cache_n > 0`; cold is the first agent turn. The recorded sessions replay agent
+requests only, so no cold turn waits for a title request: `wait` is 0.7–0.8 s in every row.
+
+**Phase 0 session** (20 requests):
+
+| Config | TTFT median | p90 | max = cold | total | warm median | warm total | peak VRAM | fdinfo gap | decode |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `phase0` | 10.6 s | 22.0 s | 67.0 s | 252 s | 9.6 s | 172.9 s | 7688 MiB | 0 | 4.27 tok/s |
+| **`phase1`** | **7.4 s** | **18.3 s** | **56.1 s** | **201 s** | 6.9 s | **137.4 s** | 7699 MiB | 0 | 4.65 tok/s |
+| `n13/ub1024` | 7.3 s | 19.2 s | 63.0 s | 211 s | 6.7 s | 140.4 s | 7799 MiB | 0 | 4.76 tok/s |
+
+**Compaction session** (24 requests, #12):
+
+| Config | TTFT median | p90 | max = cold | total | warm median | warm total | peak VRAM | fdinfo gap | decode |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `phase0` | 8.2 s | 16.0 s | 65.9 s | 278 s | 8.1 s | 181.3 s | 7674 MiB | 0 | 4.52 tok/s |
+| **`phase1`** | **6.0 s** | **14.2 s** | **54.7 s** | **220 s** | 5.4 s | **141.6 s** | 7686 MiB | 0 | 4.53 tok/s |
+| `n13/ub1024` | 5.9 s | 15.2 s | 61.9 s | 231 s | 5.2 s | 143.5 s | 7786 MiB | 0 | 4.98 tok/s |
+
+Around the compaction (TTFT s / cached / new prompt tokens):
+
+| Request | `phase0` | `phase1` | `n13/ub1024` |
+|---|--:|--:|--:|
+| 10, last turn before | 9.1 / 15951 / 691 | 7.1 / 15951 / 691 | 6.9 / 15951 / 691 |
+| 11, summary request | 30.6 / 0 / 4957 | 24.0 / 0 / 4957 | 26.0 / 0 / 4957 |
+| 12, first turn after | 11.2 / 11277 / 355 | **6.5** / 11277 / 355 | 6.2 / 11277 / 355 |
+| 13 | 5.5 / 11635 / 131 | 3.7 / 11635 / 131 | 3.5 / 11635 / 131 |
+
+Uncapped decode per request (first 3 requests, t/s):
+
+| Session | `phase0` | `phase1` | `n13/ub1024` |
+|---|--:|--:|--:|
+| Phase 0 | 4.27 / 4.78 / 3.61 | 4.43 / 4.66 / 4.65 | 4.76 / 4.75 / 4.98 |
+| compaction | 4.78 / 4.25 / 4.52 | 4.47 / 4.53 / 4.53 | 5.00 / 4.98 / 4.97 |
+
+- **The combined config wins on TTFT everywhere, with no bad interaction.**
+  - Session TTFT: −20% on the Phase 0 session (252 → 201 s), −21% on the compaction session
+    (278 → 220 s).
+  - Warm median: 9.6 → 6.9 s and 8.1 → 5.4 s.
+  - Cold turn: 11 s faster in both (67.0 → 56.1 s, 65.9 → 54.7 s).
+  - Summary request: 22% faster (30.6 → 24.0 s).
+- **The gains are what #13 and #14 measured on their own.** #13 + #14 alone gave 201–202 s of
+  session TTFT and a 6.9 s warm median on the Phase 0 session. The template, title and
+  checkpoint settings add no cost.
+- **Decode doesn't regress.** Phase 1 holds 4.4–4.7 tok/s on every request. The unpinned
+  Phase 0 config dips to 3.6 (request 3), which is the variance #14 removed. Its medians
+  (4.27 / 4.52) come from a 3-request sample.
+
+### Decision: `--n-cpu-moe 13 -ub 1024`? No, keep n 14 / ub 2048
+
+#15 left this trade-off to the roll-up. Measured again here, on top of the full combined config
+and on both sessions:
+
+| vs `phase1` | Phase 0 session | compaction session |
+|---|--:|--:|
+| decode (3-request median) | +2% (4.65 → 4.76) | +10% (4.53 → 4.98) |
+| session TTFT total | +5% (201 → 211 s) | +5% (220 → 231 s) |
+| cold first turn | +6.9 s (56.1 → 63.0) | +7.2 s (54.7 → 61.9) |
+| summary request | – | +2.0 s (24.0 → 26.0) |
+| warm median | −0.2 s | −0.2 s |
+
+Peak VRAM at 61k (#15) rises from 7766 to 7956 MiB.
+
+**Decision: stay on `--n-cpu-moe 14 -ub 2048`.**
+- TTFT comes first, and n 13 / ub 1024 loses it where it adds up. Every new session's cold turn
+  is 7 s slower, and so is every long prefill (summary requests, big tool results): a 2k-token
+  chunk takes two ubatches, and each one streams the CPU experts over PCIe. The 0.2 s gain in
+  the warm median is smaller than the loss on any single long turn.
+- The decode gain is real (+7% in #15, +2–10% here). But at ~4.7 tok/s it saves only ~10 s on a
+  1000-token reply, about what one cold turn loses.
+- n 14 also keeps 190 MiB more VRAM headroom at near-full context. A spill near 64k is a crash,
+  not just a slowdown (#15).
+- **Revisit when the cost per ubatch changes.** Phase 7 (#8) may make the PCIe stream cheaper,
+  and Phase 3 (#4) kernels shrink the decode gain from each layer moved to the GPU. Rerun this
+  A/B and `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh` then.
+
+`deploy/llama-server.env.example` is unchanged: it is the combined Phase 1 config.
+
+### Live session
+
+A person records this session by following `docs/bench/phase1-live.md`, with the same task as
+Phase 0:
+- the OpenCode TUI, in a scratch copy of `tools/` at `0dbd319`;
+- two turns: "add `--max-records` with a test", then "update the docstring and rerun the tests";
+- through `tools/recproxy.py` to the service running the combined config.
+
+> **PLACEHOLDER: live per-turn table.** Paste the output of `python3 tools/session_report.py
+> bench-results/sessions/phase1-live.jsonl` here: the table and its summary lines.
+
+**vs the Phase 0 baseline.** The live columns compare one recording with another, but
+generation lengths differ between live sessions. The replay columns are the like-for-like check.
+
+| Metric | Phase 0 live | Phase 1 live | Phase 0 config, replay | Phase 1 config, replay |
+|---|--:|--:|--:|--:|
+| TTFT median, all requests | 8.5 s | _TBD_ | 10.6 s | 7.4 s |
+| warm-turn TTFT median (`warm turns`, `cache_n > 0`) | 7.5 s | _TBD_ | 9.6 s | 6.9 s |
+| cold first agent turn | 128.6 s | _TBD_ | 67.0 s | 56.1 s |
+| decode median | 4.56 tok/s | _TBD_ | 4.27 tok/s | 4.65 tok/s |
+
+- The Phase 0 figure #16 quotes ("warm-turn TTFT median 8.5 s") is the median over all requests
+  with a TTFT, including the title request. `session_report.py`'s `warm turns` line (requests
+  with `cache_n > 0`) gives 7.5 s for the same recording, so the table lists both.
+- **Replay warm turns are slower than live ones.** The capped replay generates only 8 tokens, so
+  each next request has to prefill the recorded reply as new tokens (median 455 new tokens per
+  warm turn vs 182 live). Compare live with live, and replay with replay.
+
+### Code follow-ups (Phase 2–7)
+
+Phase 1 needed no code. The findings that will need code, and where they are linked:
+
+| Finding | Source | Issue |
+|---|---|---|
+| The scalar CPU expert path is flat at ~6 t/s, and the CPU/GPU crossover is batch 4. Re-tune `GGML_OP_OFFLOAD_MIN_BATCH` after the kernels land | #13 | #4, #8 (commented by #13) |
+| The ~1.2 s fixed PCIe stream per offloaded ubatch is the floor for small turns. It is also why ub 1024 loses TTFT | #13, #15, #16 | #8 |
+| Benchmark kernels with the pinned `-t 12 -C 0xfff --cpu-strict 1` (unpinned decode varies by ±10%). The Phase 1 decode baseline is the reference | #14, #16 | #4, #5 |
+| The CPU now runs only 1–3-token batches, so a medium-batch CPU tile only matters if CPU kernels move the crossover up | #13, #14 | #7 |
+| `--numa distribute` is a no-op (one node, no SRAT). With `--load-mode none` the CPU experts sit in a driver-pinned `Vulkan_Host` buffer, not in file pages, so placement has to handle that buffer | #14 | #6 |
+| VRAM grows with context depth, and a spill near 64k aborts in `sched_copy_experts`. Every Vulkan or buffer change needs the 61k `vram-fit.sh` check | #15 | #8 |
+| Phase 1 already built the harness and gates: replay, config A/B with the fdinfo spill check, the compaction session, and the KL gate for config changes. A llama.cpp upgrade must re-run checkpoint placement (#12), the template check (#11), the offload crossover (#13) and the 61k fit (#15) | #11–#15 | #3 |
+
+### Draft summary for #2 (post after the live session)
+
+Fill in the `_TBD_` values from the live session, then post this on #2.
+
+```markdown
+## Phase 1 results: configuration only, no code
+
+Full write-up: `docs/bench/phase1.md` ("Phase 1 roll-up (#16)"). Decisions: `docs/plan.md`.
+
+**Shipped config** (`deploy/llama-server.env.example`, `deploy/opencode.json`):
+- OpenCode's title agent off (#10)
+- pinned chat-template date (#11)
+- SWA checkpoints, no `--swa-full` (#12)
+- `--load-mode none` + `GGML_OP_OFFLOAD_MIN_BATCH=4` (#13)
+- `-t 12 -C 0xfff --cpu-strict 1` (#14)
+- `--n-cpu-moe 14`, f16 KV, `-ub 2048` (#15, #16)
+- `--cache-ram 32768`, 64k context, `--parallel 1`
+
+**Live OpenCode session, same task as Phase 0:**
+
+| | Phase 0 | Phase 1 |
+|---|--:|--:|
+| TTFT median, all requests | 8.5 s | _TBD_ |
+| warm-turn TTFT median | 7.5 s | _TBD_ |
+| cold first turn | 128.6 s | _TBD_ |
+| decode median | 4.56 tok/s | _TBD_ |
+
+**Replay A/B** (`tools/config_ab.py`, Phase 0 service config vs Phase 1):
+
+| Session | TTFT total | warm median | cold turn | decode |
+|---|--:|--:|--:|--:|
+| Phase 0 (20 req) | 252 → 201 s (−20%) | 9.6 → 6.9 s | 67.0 → 56.1 s | 4.27 → 4.65 tok/s |
+| compaction (24 req) | 278 → 220 s (−21%) | 8.1 → 5.4 s | 65.9 → 54.7 s | 4.52 → 4.53 tok/s |
+
+Neither replay spilled VRAM (fdinfo gap 0), and a 61k-token prefill completes (peak 7766 MiB).
+
+**Not shipped:**
+- `--swa-full`: −19–34% decode.
+- q8_0 KV: fails the KL gate.
+- `--numa distribute`: a no-op with one NUMA node.
+- `--n-cpu-moe 13`: crashes near 64k at ub 2048. At ub 1024 it gains 2–10% decode but costs 5%
+  of TTFT and a 7 s slower cold turn.
+
+**Checklist:**
+- Prompt cache, `--cache-ram` ≈ 32 GB: kept, plus the pinned date (#11) and checkpoints (#12).
+- `--n-cpu-moe` split, `-t 12`, `--numa distribute`: n 14; `-t 12`, pinned; no `--numa` (#14, #15).
+- Batch/ubatch sizes, KV cache type: `-b`/`-ub 2048`, f16 KV (#15).
+
+Code follow-ups are linked from #3–#8 (table in the doc). Phase 2 is next.
+```
