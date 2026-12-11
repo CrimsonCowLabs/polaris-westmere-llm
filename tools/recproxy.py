@@ -2,7 +2,9 @@
 
 Sits between a client (OpenCode) and llama-server, passes every byte through
 unchanged, and appends one JSONL record per POST: the request body (for replay)
-plus client-side TTFT / decode rate and llama-server's own timings.
+plus client-side TTFT / decode rate and llama-server's own timings. A POST whose
+client hung up mid-response is still recorded, with what arrived before the
+hang-up and `"client_aborted": true`; the upstream request is closed then.
 
     python3 tools/recproxy.py --listen 127.0.0.1:8081 \\
         --upstream http://127.0.0.1:8080 --record sessions/run1.jsonl
@@ -74,6 +76,12 @@ def measure_stream(events, t_request):
     }
 
 
+def completed(record) -> bool:
+    """Whether a recorded request got its whole response: not an HTTP error
+    and not cut short by the client hanging up. Replays carry no status."""
+    return record.get("status", 200) == 200 and not record.get("client_aborted")
+
+
 def make_proxy(listen, upstream, record_path):
     """Build (but don't start) a recording proxy server."""
     up = urllib.parse.urlsplit(upstream)
@@ -91,21 +99,29 @@ def make_proxy(listen, upstream, record_path):
             t_request = time.monotonic()
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
-            self.send_response_only(resp.status, resp.reason)
-            for k, v in resp.getheaders():
-                if k.lower() not in _HOP_BY_HOP:
-                    self.send_header(k, v)
-            self.end_headers()
             events = []
-            while True:
-                line = resp.readline()
-                if not line:
-                    break
-                events.append((time.monotonic(), line))
-                self.wfile.write(line)
-                self.wfile.flush()
-            conn.close()
-            return t_request, resp.status, events
+            aborted = False
+            try:
+                self.send_response_only(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() not in _HOP_BY_HOP:
+                        self.send_header(k, v)
+                self.end_headers()
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    events.append((time.monotonic(), line))
+                    self.wfile.write(line)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                # The client hung up (e.g. OpenCode aborting its title request).
+                # Stop reading upstream; closing it lets llama-server stop too.
+                aborted = True
+                self.close_connection = True
+            finally:
+                conn.close()
+            return t_request, resp.status, events, aborted
 
         def do_GET(self):
             self._forward(None)
@@ -113,7 +129,7 @@ def make_proxy(listen, upstream, record_path):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             wall = time.time()
-            t_request, status, events = self._forward(body)
+            t_request, status, events, aborted = self._forward(body)
             try:
                 request = json.loads(body)
             except ValueError:
@@ -121,6 +137,8 @@ def make_proxy(listen, upstream, record_path):
             record = {"ts": wall, "path": self.path, "status": status,
                       "request": request,
                       "metrics": measure_stream(events, t_request)}
+            if aborted:  # metrics cover only what arrived before the hang-up
+                record["client_aborted"] = True
             with lock, record_path.open("a") as f:
                 f.write(json.dumps(record) + "\n")
 

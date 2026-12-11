@@ -10,6 +10,8 @@ import json
 import statistics
 import sys
 
+from recproxy import completed
+
 
 def rows(path):
     with open(path) as f:
@@ -28,7 +30,7 @@ def rows(path):
 
 
 def first_turn(records):
-    """The session's first agent turn (the first successful request carrying
+    """The session's first agent turn (the first completed request carrying
     `tools`; OpenCode's title request has none) and how long its first token waited
     beyond the server's own prefill time (`prompt_ms`).
 
@@ -38,8 +40,7 @@ def first_turn(records):
     """
     for i, rec in enumerate(records, 1):
         request = rec.get("request")
-        if (not isinstance(request, dict) or not request.get("tools")
-                or rec.get("status", 200) != 200):  # replays carry no status
+        if not isinstance(request, dict) or not request.get("tools") or not completed(rec):
             continue
         m = rec.get("metrics") or {}
         ttft_ms = m.get("ttft_ms")

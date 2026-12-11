@@ -114,8 +114,9 @@ class BuildSession(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             failed = dict(agent(TURN1_USER, self.A), status=500)
+            aborted = dict(agent(TURN1_USER, self.T), status=200, client_aborted=True)
             (d / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
-                agent(TURN1_USER), failed, agent(TURN1_USER, self.A)]))
+                agent(TURN1_USER), failed, aborted, agent(TURN1_USER, self.A)]))
             (d / "donor.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
                 agent(TURN2_USER), agent(TURN2_USER, self.A),
                 agent(TURN2_USER, self.A, self.T)]))
@@ -129,7 +130,8 @@ class BuildSession(unittest.TestCase):
     def test_compacts_after_the_nth_good_agent_request_and_appends_the_deltas(self):
         out = self.run_main("--at", "2", "--deltas", "2-3")
         self.assertEqual(len(out), 2 + 1 + 1 + 2)
-        self.assertEqual(out[1]["request"]["messages"][-1], self.A)  # the 500 is skipped
+        # the 500 and the request the client aborted are skipped
+        self.assertEqual(out[1]["request"]["messages"][-1], self.A)
         self.assertNotIn("tools", out[2]["request"])
         self.assertEqual(out[3]["request"]["messages"][1:],
                          [{"role": "user", "content": RECAP},

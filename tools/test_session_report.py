@@ -46,6 +46,10 @@ class FirstTurn(unittest.TestCase):
         ok = dict(PHASE0_FIRST_TURN, status=200)
         self.assertEqual(first_turn([TITLE, failed, ok])["index"], 3)
 
+    def test_an_agent_request_the_client_aborted_is_not_the_first_turn(self):
+        aborted = dict(rec(None, None), status=200, client_aborted=True)
+        self.assertEqual(first_turn([TITLE, aborted, PHASE0_FIRST_TURN])["index"], 3)
+
     def test_no_agent_turn_means_no_answer(self):
         self.assertIsNone(first_turn([TITLE]))
 

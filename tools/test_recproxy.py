@@ -1,6 +1,10 @@
+import contextlib
+import io
 import json
+import socket
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -142,11 +146,93 @@ class Proxy(unittest.TestCase):
         self.assertEqual(rec["metrics"]["completion_chunks"], 2)
         self.assertEqual(rec["metrics"]["server_timings"], {"cache_n": 7})
         self.assertGreater(rec["metrics"]["ttft_ms"], 0)
+        self.assertNotIn("client_aborted", rec)
 
     def test_get_passes_through_without_recording(self):
         with urllib.request.urlopen(self.base + "/v1/models") as resp:
             self.assertEqual(json.loads(resp.read()), {"data": [{"id": "gpt-oss-20b"}]})
         self.assertFalse(self.record.exists() and self.record.read_text())
+
+
+SLOW_CHUNKS = 200  # at 20 ms each: ~4 s if the proxy kept reading after the client left
+
+
+class SlowLlamaServer(BaseHTTPRequestHandler):
+    """Streams tokens slowly, like decode; notes how far it got before the
+    proxy hung up on it."""
+    sent = 0
+    done = threading.Event()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            self.wfile.write(ROLE + b"\n")
+            for _ in range(SLOW_CHUNKS):
+                self.wfile.write(tok("x") + b"\n")
+                self.wfile.flush()
+                SlowLlamaServer.sent += 1
+                time.sleep(0.02)
+        except OSError:
+            pass
+        finally:
+            SlowLlamaServer.done.set()
+
+    def log_message(self, *args):
+        pass
+
+
+class ClientAbort(unittest.TestCase):
+    """OpenCode aborts its title request mid-stream: the proxy must still
+    record what it saw, and stop reading the upstream stream."""
+
+    def setUp(self):
+        SlowLlamaServer.sent = 0
+        SlowLlamaServer.done = threading.Event()
+        self.upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), SlowLlamaServer))
+        self.record = Path(tempfile.mkdtemp()) / "session.jsonl"
+        up = "http://127.0.0.1:%d" % self.upstream.server_port
+        self.proxy = serve(make_proxy(("127.0.0.1", 0), up, self.record))
+
+    def tearDown(self):
+        for s in (self.proxy, self.upstream):
+            s.shutdown()
+            s.server_close()
+
+    def test_a_client_that_hangs_up_mid_stream_is_recorded_as_aborted(self):
+        request = {"model": "gpt-oss-20b", "stream": True,
+                   "messages": [{"role": "user", "content": "title?"}]}
+        body = json.dumps(request).encode()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            client = socket.create_connection(("127.0.0.1", self.proxy.server_port))
+            client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                           b"Content-Type: application/json\r\n"
+                           b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            got = b""
+            while b'"content":"x"' not in got:
+                got += client.recv(4096)
+            client.close()
+
+            deadline = time.monotonic() + 2.0
+            while not (self.record.exists() and self.record.read_text()):
+                self.assertLess(time.monotonic(), deadline, "no record written")
+                time.sleep(0.02)
+            # The proxy closed the upstream connection instead of draining it.
+            self.assertTrue(SlowLlamaServer.done.wait(2.0))
+
+        self.assertLess(SlowLlamaServer.sent, SLOW_CHUNKS)
+        records = [json.loads(l) for l in self.record.read_text().splitlines()]
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertTrue(rec["client_aborted"])
+        self.assertEqual(rec["request"], request)
+        self.assertEqual(rec["status"], 200)
+        self.assertGreaterEqual(rec["metrics"]["completion_chunks"], 1)
+        self.assertGreater(rec["metrics"]["ttft_ms"], 0)
+        self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":

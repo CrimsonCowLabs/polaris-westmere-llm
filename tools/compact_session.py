@@ -32,7 +32,7 @@ import copy
 import json
 import urllib.request
 
-from recproxy import _parse_sse_line
+from recproxy import _parse_sse_line, completed
 
 SUMMARY_SYSTEM = (
     "You are a context summarization agent. You are given a conversation between a user "
@@ -203,7 +203,7 @@ def main(argv=None):
     if not (a.server or a.summary_file):
         ap.error("need --server or --summary-file")
     agents = [r for r in _load(a.session)
-              if r["request"].get("tools") and r.get("status", 200) == 200]
+              if r["request"].get("tools") and completed(r)]
     if not 1 <= a.at <= len(agents):
         ap.error(f"--at must be 1..{len(agents)} (agent requests in --session)")
     first, last_n = (int(x) for x in a.deltas.split("-"))
