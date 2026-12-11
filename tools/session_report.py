@@ -1,4 +1,6 @@
-"""Summarize a recorded/replayed session JSONL: one row per request.
+"""Summarize a recorded/replayed session JSONL: one row per request,
+then the first agent turn's TTFT against its own prefill time (how long it
+waited for the server, e.g. behind OpenCode's title request).
 
     python3 tools/session_report.py bench-results/sessions/phase0-baseline.jsonl
 """
@@ -24,11 +26,41 @@ def rows(path):
             }
 
 
+def first_turn(records):
+    """The session's first agent turn (the first successful request carrying
+    `tools`; OpenCode's title request has none) and how long its first token waited
+    beyond the server's own prefill time (`prompt_ms`).
+
+    wait_share = (TTFT - prefill) / prefill. Near 0 means the turn started
+    prefill as soon as it arrived; Phase 0's turn queued behind the title
+    request and waited ~95% of its prefill again. None if no agent turn.
+    """
+    for i, rec in enumerate(records, 1):
+        request = rec.get("request")
+        if (not isinstance(request, dict) or not request.get("tools")
+                or rec.get("status", 200) != 200):  # replays carry no status
+            continue
+        m = rec.get("metrics") or {}
+        ttft_ms = m.get("ttft_ms")
+        prompt_ms = (m.get("server_timings") or {}).get("prompt_ms")
+        wait_ms = ttft_ms - prompt_ms if None not in (ttft_ms, prompt_ms) else None
+        return {
+            "index": i,
+            "ttft_s": ttft_ms / 1000 if ttft_ms is not None else None,
+            "prompt_s": prompt_ms / 1000 if prompt_ms is not None else None,
+            "wait_s": wait_ms / 1000 if wait_ms is not None else None,
+            "wait_share": wait_ms / prompt_ms if wait_ms is not None and prompt_ms else None,
+        }
+    return None
+
+
 def fmt(v, spec):
     return format(v, spec) if isinstance(v, (int, float)) else "-"
 
 
 def main(path):
+    with open(path) as f:
+        ft = first_turn([json.loads(line) for line in f])
     rs = list(rows(path))
     print("| # | TTFT s | cached | new prompt | prefill t/s | gen tok | decode t/s |")
     print("|--:|--:|--:|--:|--:|--:|--:|")
@@ -42,6 +74,11 @@ def main(path):
         print(f"\nrequests {len(rs)} · TTFT median {statistics.median(ttfts):.1f} s, "
               f"max {max(ttfts):.1f} s, total {sum(ttfts):.0f} s · "
               f"decode median {statistics.median(tgs):.2f} tok/s")
+    if ft is not None:
+        share = ft["wait_share"] * 100 if ft["wait_share"] is not None else None
+        print(f"\nfirst turn #{ft['index']}: TTFT {fmt(ft['ttft_s'], '.1f')} s, "
+              f"prefill {fmt(ft['prompt_s'], '.1f')} s, wait {fmt(ft['wait_s'], '.1f')} s "
+              f"({fmt(share, '+.0f')}%)")
 
 
 if __name__ == "__main__":

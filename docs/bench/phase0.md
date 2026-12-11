@@ -117,6 +117,8 @@ Findings:
 1. **Cold start = 11.6k-token system prompt + tools ≈ 66 s of prefill**, plus ~60 s of
    **queueing**: OpenCode fires its title-generation request at the same moment as the first
    turn, and with `--parallel 1` the agent turn waits for the title to finish decoding (row 1).
+   **Fixed in #10:** `deploy/opencode.json` disables OpenCode's title agent. See
+   "First turn vs title generation" below.
 2. **Small-batch prefill is slow: 13–38 t/s for 100–200-token follow-ups**, so even a tiny
    tool result costs ~5–6 s TTFT. Below the GPU op-offload batch threshold, the CPU-resident
    experts go through the scalar MXFP4 path. Phase 3/4 kernels should help warm TTFT, not only
@@ -143,3 +145,36 @@ server per config:
 to the CPU, which costs ~22% of decode. This session never compacted its context, though, and
 compaction is the case `--swa-full` was expected to win. Follow-up: #12. The service keeps
 checkpoints.
+
+## First turn vs title generation (#10)
+
+Live `opencode run` sessions (OpenCode 1.19.6, one turn, scratch copy of `tools/`, through
+`tools/recproxy.py`), each on a freshly restarted server. "Wait" is the first agent turn's TTFT
+minus its own server prefill time (`prompt_ms`); `tools/session_report.py` prints it as the
+`first turn` line.
+
+| Config | title request | first-turn TTFT | prefill | wait | turn decode | peak VRAM | spill |
+|---|---|--:|--:|--:|--:|--:|---|
+| Phase 0 recording (`--parallel 1`, title on) | 12.3 s TTFT, 209 tok | 128.6 s | 66.1 s | 62.6 s (+95%) | 4.90 tok/s | – | – |
+| `--parallel 1`, title on (before) | 11.9 s TTFT, 95 tok | 97.7 s | 65.5 s | 32.1 s (+49%) | 4.72 tok/s | – | – |
+| **`--parallel 1`, `agent.title.disable`** (chosen) | none | **66.7 s** | 65.9 s | **0.8 s (+1%)** | 4.64 tok/s | – | – |
+| `--parallel 2 --kv-unified`, title on | concurrent | 73.9 s | 67.6 s | 6.3 s (+9%) | 2.46 tok/s | 7661 MiB | none |
+
+Before the fix the wait is the title request's whole prefill + decode, so it scales with
+however long a title the model writes (32–63 s seen).
+
+`--parallel 2 --kv-unified` keeps `-c 65536` as one shared pool, and `/slots` reports
+`n_ctx` 65536 for each slot, so the agent keeps its 64k and nothing spills (amdgpu fdinfo shows
+no VRAM buffer placed in GTT). It still loses: the title decodes alongside the agent's prefill and
+first tokens. That slows the prefill itself (67.6 s vs 65.9 s), so the first-turn TTFT is 7.2 s
+(11%) above the chosen config even though "wait" shows only 6.3 s, and the agent decodes at half
+speed while the title runs.
+(`opencode run` aborts the title request when the turn ends; the TUI would let it finish.)
+Without `--kv-unified`, two slots split `-c` and the agent would get 32k.
+
+The title request is the only tool-less request in the 20-request Phase 0 session, so no other
+hidden OpenCode agent (summary, compaction) queued ahead of a later turn there. A session that
+compacts would send one; that is #12's territory.
+
+Chosen: disable the title agent; the service stays at `--parallel 1`. The cost is that sessions
+keep OpenCode's default title instead of a generated one.

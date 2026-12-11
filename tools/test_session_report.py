@@ -1,0 +1,84 @@
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from session_report import first_turn, main
+
+
+def rec(ttft_ms, prompt_ms, tools=True):
+    request = {"messages": [{"role": "user", "content": "x"}]}
+    if tools:
+        request["tools"] = [{"type": "function", "function": {"name": "bash"}}]
+    return {"path": "/v1/chat/completions", "request": request,
+            "metrics": {"ttft_ms": ttft_ms,
+                        "server_timings": {"prompt_ms": prompt_ms,
+                                               "predicted_per_second": 4.5}}}
+
+
+# Phase 0's recorded session: OpenCode's title request (no tools) went first,
+# and the agent turn queued behind it on the single slot.
+TITLE = rec(12284.0, 11617.0, tools=False)
+PHASE0_FIRST_TURN = rec(128623.0, 66057.0)
+
+
+class FirstTurn(unittest.TestCase):
+    def test_skips_the_title_request_and_reports_the_agent_turn(self):
+        ft = first_turn([TITLE, PHASE0_FIRST_TURN, rec(14576.0, 13862.0)])
+        self.assertEqual(ft["index"], 2)
+        self.assertAlmostEqual(ft["ttft_s"], 128.623)
+        self.assertAlmostEqual(ft["prompt_s"], 66.057)
+
+    def test_wait_is_ttft_beyond_prefill_as_a_share_of_prefill(self):
+        ft = first_turn([TITLE, PHASE0_FIRST_TURN])
+        self.assertAlmostEqual(ft["wait_s"], 62.566)
+        self.assertAlmostEqual(ft["wait_share"], 0.94715, places=5)
+
+    def test_unqueued_turn_has_almost_no_wait(self):
+        ft = first_turn([rec(67000.0, 66000.0), TITLE])
+        self.assertEqual(ft["index"], 1)
+        self.assertAlmostEqual(ft["wait_share"], 1 / 66, places=4)
+
+    def test_a_failed_agent_request_is_not_the_first_turn(self):
+        failed = dict(rec(None, None), status=500)
+        ok = dict(PHASE0_FIRST_TURN, status=200)
+        self.assertEqual(first_turn([TITLE, failed, ok])["index"], 3)
+
+    def test_no_agent_turn_means_no_answer(self):
+        self.assertIsNone(first_turn([TITLE]))
+
+    def test_missing_ttft_or_timings_leave_wait_unknown(self):
+        no_token = rec(None, 66000.0)
+        ft = first_turn([no_token])
+        self.assertIsNone(ft["ttft_s"])
+        self.assertIsNone(ft["wait_share"])
+        no_timings = {"path": "/v1/chat/completions",
+                      "request": {"tools": [{}]}, "metrics": {"ttft_ms": 5000.0}}
+        ft = first_turn([no_timings])
+        self.assertIsNone(ft["prompt_s"])
+        self.assertIsNone(ft["wait_s"])
+
+
+class Report(unittest.TestCase):
+    def report(self, records):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "s.jsonl")
+            path.write_text("".join(json.dumps(r) + "\n" for r in records))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(str(path))
+            return out.getvalue()
+
+    def test_names_the_first_turn_its_prefill_and_its_wait(self):
+        out = self.report([TITLE, PHASE0_FIRST_TURN])
+        self.assertIn("\n\nfirst turn #2: TTFT 128.6 s, prefill 66.1 s, wait 62.6 s (+95%)\n",
+                      out)
+
+    def test_no_first_turn_line_without_an_agent_turn(self):
+        self.assertNotIn("first turn", self.report([TITLE]))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -15,5 +15,8 @@
       }
     }
   },
-  "model": "macpro/gpt-oss-20b"
+  "model": "macpro/gpt-oss-20b",
+  "agent": {
+    "title": { "disable": true }
+  }
 }

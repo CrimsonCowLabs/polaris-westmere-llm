@@ -83,6 +83,9 @@ Mac's own startup menu is invisible.
 - **OpenCode** on the MacBook → Tailscale → llama-server `/v1/chat/completions`.
   - Custom provider: `openai-compatible` with `baseURL: http://<macpro-tailscale-host>:8080/v1`, models listed
     explicitly.
+  - OpenCode's title agent is disabled (`agent.title.disable` in `deploy/opencode.json`): with
+    one server slot the title request delayed the first turn by 30–60 s, and a second slot halves
+    decode while the title runs (#10).
   - T3 Code dropped: it only drives agent CLIs, and the Codex path needs the Responses API, which
     llama-server only translates and can't keep stateful.
 - Prompt caching:
