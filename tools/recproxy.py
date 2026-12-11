@@ -104,12 +104,25 @@ def _delivered_chunks(events) -> int:
     return measure_stream(events[:-1], 0.0)["completion_chunks"]
 
 
+def incomplete_reason(record):
+    """Why a recorded request did not get its whole response, or None if it
+    did: "http_error" (a status other than 200), "client_aborted" (the client
+    hung up mid-stream) or "upstream_failed" (the upstream failed, mid-stream
+    or before the response), checked in that order. Replays carry no status,
+    nor do upstream failures before the response."""
+    if record.get("status", 200) != 200:
+        return "http_error"
+    if record.get("client_aborted"):
+        return "client_aborted"
+    if record.get("upstream_failed"):
+        return "upstream_failed"
+    return None
+
+
 def completed(record) -> bool:
-    """Whether a recorded request got its whole response: not an HTTP error
-    and not cut short by the client hanging up or the upstream failing.
-    Replays carry no status, nor do upstream failures before the response."""
-    return (record.get("status", 200) == 200 and not record.get("client_aborted")
-            and not record.get("upstream_failed"))
+    """Whether a recorded request got its whole response (incomplete_reason()
+    has no reason for it)."""
+    return incomplete_reason(record) is None
 
 
 def make_proxy(listen, upstream, record_path):

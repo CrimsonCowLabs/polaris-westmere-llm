@@ -24,7 +24,6 @@ import math
 import os
 import re
 import signal
-import statistics
 import subprocess
 import sys
 import threading
@@ -33,7 +32,7 @@ import urllib.request
 from pathlib import Path
 
 from replay import replay_record
-from session_report import rows as report_rows
+from session_report import median, rows as report_rows
 
 
 def env_value(text, key):
@@ -117,12 +116,12 @@ def summarize(rows):
     new = sum(r["prompt_n"] or 0 for r in rows)
     return {
         "requests": len(rows),
-        "ttft_median": statistics.median(ttfts) if ttfts else None,
+        "ttft_median": median(ttfts),
         "ttft_p90": ttfts[math.ceil(0.9 * len(ttfts)) - 1] if ttfts else None,
         "ttft_max": ttfts[-1] if ttfts else None,
         "ttft_total": sum(ttfts) if ttfts else None,
         "cached_share": cached / (cached + new) if cached + new else None,
-        "decode_median": statistics.median(tgs) if tgs else None,
+        "decode_median": median(tgs),
         "abort_capped": sum(1 for r in rows if r.get("abort_capped")),
     }
 

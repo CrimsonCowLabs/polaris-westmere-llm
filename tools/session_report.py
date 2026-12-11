@@ -12,7 +12,7 @@ import json
 import statistics
 import sys
 
-from recproxy import completed
+from recproxy import completed, incomplete_reason
 
 
 def rows(path):
@@ -36,32 +36,19 @@ def median(xs):
     return statistics.median(xs) if xs else None
 
 
-# Why a request did not complete (recproxy.completed() is False): its label in
-# the summary line, singular and plural, in the order the summary lists them.
+# Each reason recproxy.incomplete_reason() gives: its label in the summary
+# line, singular and plural, in the order the summary lists them. A reason
+# recproxy adds later needs a label here (test_recproxy checks they match).
 EXCLUDED = {"http_error": ("HTTP error", "HTTP errors"),
             "client_aborted": ("client abort", "client aborts"),
-            "upstream_failed": ("upstream failure", "upstream failures"),
-            "other": ("incomplete", "incomplete")}
-
-
-def exclusion(rec):
-    """Why recproxy.completed() rejects rec: an HTTP error status, the client
-    hanging up mid-stream, or the upstream failing mid-stream ("other" for a
-    reason recproxy may add later)."""
-    if rec.get("status", 200) != 200:
-        return "http_error"
-    if rec.get("client_aborted"):
-        return "client_aborted"
-    if rec.get("upstream_failed"):
-        return "upstream_failed"
-    return "other"
+            "upstream_failed": ("upstream failure", "upstream failures")}
 
 
 def excluded_note(records):
     """The summary's note on the records that did not complete, e.g.
     ' (3 excluded: 1 HTTP error, 1 client abort, 1 upstream failure)';
     empty if every one did."""
-    reasons = [exclusion(r) for r in records if not completed(r)]
+    reasons = [r for r in map(incomplete_reason, records) if r]
     if not reasons:
         return ""
     counts = ", ".join(f"{n} {EXCLUDED[k][n > 1]}"

@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import session_report
-from recproxy import completed, make_proxy, measure_stream
+from recproxy import completed, incomplete_reason, make_proxy, measure_stream
 from replay import replay_cap
 
 
@@ -87,6 +87,44 @@ class Completed(unittest.TestCase):
     def test_an_upstream_failed_record_is_not_completed(self):
         self.assertFalse(completed({"status": 200, "upstream_failed": True}))
 
+
+# Every record shape recproxy and replay write, and why it didn't complete.
+RECORD_SHAPES = [
+    ("normal", {"status": 200}, None),
+    ("replay, no status", {}, None),
+    ("HTTP error", {"status": 500}, "http_error"),
+    ("client aborted", {"status": 200, "client_aborted": True}, "client_aborted"),
+    ("upstream failed mid-stream", {"status": 200, "upstream_failed": True},
+     "upstream_failed"),
+    ("upstream failed before the response", {"upstream_failed": True},
+     "upstream_failed"),
+]
+
+
+class IncompleteReason(unittest.TestCase):
+    def test_gives_the_reason_for_every_record_shape(self):
+        for name, rec, reason in RECORD_SHAPES:
+            with self.subTest(name):
+                self.assertEqual(incomplete_reason(rec), reason)
+
+    def test_completed_exactly_when_there_is_no_reason(self):
+        for name, rec, reason in RECORD_SHAPES:
+            with self.subTest(name):
+                self.assertEqual(completed(rec), reason is None)
+
+    def test_an_http_error_outranks_an_abort_or_upstream_failure(self):
+        self.assertEqual(incomplete_reason(
+            {"status": 502, "client_aborted": True, "upstream_failed": True}),
+            "http_error")
+
+    def test_a_client_abort_outranks_an_upstream_failure(self):
+        self.assertEqual(incomplete_reason(
+            {"status": 200, "client_aborted": True, "upstream_failed": True}),
+            "client_aborted")
+
+    def test_the_session_report_has_a_label_for_every_reason(self):
+        reasons = {r for _, _, r in RECORD_SHAPES if r}
+        self.assertEqual(set(session_report.EXCLUDED), reasons)
 
 
 UPSTREAM_BODY = (
