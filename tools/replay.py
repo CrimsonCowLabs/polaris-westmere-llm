@@ -1,5 +1,8 @@
 """Replay a recorded session against a llama-server, in order, and record
 fresh metrics. Restart the server first so its prompt cache starts empty.
+A request the client aborted in the recording (`client_aborted`) is capped at
+the tokens the client received, so it holds the server about as long as it did
+live; its output line carries `"abort_capped": true` when that cap applied.
 
     python3 tools/replay.py --session bench-results/sessions/phase0-baseline.jsonl \\
         --server http://HOST:8080 --out bench-results/sessions/replay-swa-full.jsonl
@@ -13,11 +16,35 @@ import urllib.request
 from recproxy import measure_stream
 
 
+def aborted_cap(rec):
+    """Generation cap for replaying a request the client aborted in the
+    recording: the token chunks the client received (recproxy's
+    `completion_chunks`; one chunk is about one token for llama-server), but at
+    least 1, since `max_tokens: 0` isn't a cap to llama.cpp. None if the
+    record isn't `client_aborted`."""
+    if not rec.get("client_aborted"):
+        return None
+    return max(1, (rec.get("metrics") or {}).get("completion_chunks") or 0)
+
+
+def replay_cap(rec, max_tokens=None):
+    """(cap, abort_capped): the generation cap to replay rec with (None for
+    none), the smaller of the global `max_tokens` and aborted_cap(rec), and
+    whether the abort cap is the one in effect (strictly below the global)."""
+    abort = aborted_cap(rec)
+    if abort is not None and (max_tokens is None or abort < max_tokens):
+        return abort, True
+    return max_tokens, False
+
+
 def replay_one(server, rec, max_tokens=None):
+    """Send rec's request, streamed, capped per replay_cap(); return the
+    recproxy.measure_stream() metrics."""
     body = dict(rec["request"])
     body["stream"] = True
-    if max_tokens is not None:
-        body["max_tokens"] = max_tokens
+    cap, _ = replay_cap(rec, max_tokens)
+    if cap is not None:
+        body["max_tokens"] = cap
     req = urllib.request.Request(server.rstrip("/") + rec["path"],
                                  data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -27,6 +54,17 @@ def replay_one(server, rec, max_tokens=None):
         for line in resp:
             events.append((time.monotonic(), line))
     return measure_stream(events, t0)
+
+
+def replay_record(server, rec, max_tokens=None):
+    """Replay rec and return its line for the replay JSONL: path, request and
+    fresh metrics, plus `"abort_capped": true` when the request was capped
+    because the client aborted it in the recording (see replay_cap())."""
+    out = {"path": rec["path"], "request": rec["request"],
+           "metrics": replay_one(server, rec, max_tokens)}
+    if replay_cap(rec, max_tokens)[1]:
+        out["abort_capped"] = True
+    return out
 
 
 def main():
@@ -41,9 +79,9 @@ def main():
         recs = [json.loads(l) for l in f if l.strip()]
     with open(a.out, "w") as out:
         for i, rec in enumerate(recs, 1):
-            m = replay_one(a.server, rec, a.max_tokens)
-            out.write(json.dumps({"path": rec["path"], "request": rec["request"],
-                                  "metrics": m}) + "\n")
+            line = replay_record(a.server, rec, a.max_tokens)
+            m = line["metrics"]
+            out.write(json.dumps(line) + "\n")
             out.flush()
             print(f"{i}/{len(recs)} ttft {m['ttft_ms'] or 0:.0f} ms "
                   f"decode {m['decode_tps'] or 0:.2f} tok/s", flush=True)

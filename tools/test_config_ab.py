@@ -1,11 +1,15 @@
+import contextlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_config, env_value,
                        failed_result, is_spill, parse_config, parse_fdinfo, render_table,
-                       restoring, spill_reasons, spilled_mib, summarize, parse_config_env, with_env_line,
-                       with_env_value)
+                       replay_session, restoring, spill_reasons, spilled_mib, summarize,
+                       parse_config_env, with_env_line, with_env_value)
+from test_replay import fake_llama_server, record
 
 ENV = """# /etc/default/llama-server: host-local
 LLAMA_HOST=10.0.0.5            # this host's address
@@ -106,9 +110,9 @@ class Configs(unittest.TestCase):
             env_by_config(["a"], [("typo", "K", "1")])
 
 
-def row(ttft_s=None, cache_n=None, prompt_n=None, tg_tps=None):
+def row(ttft_s=None, cache_n=None, prompt_n=None, tg_tps=None, **extra):
     return {"ttft_s": ttft_s, "cache_n": cache_n, "prompt_n": prompt_n,
-            "pp_tps": None, "tg_n": None, "tg_tps": tg_tps}
+            "pp_tps": None, "tg_n": None, "tg_tps": tg_tps, **extra}
 
 
 class Summary(unittest.TestCase):
@@ -132,6 +136,16 @@ class Summary(unittest.TestCase):
         s = summarize([row(1, tg_tps=4.0), row(1, tg_tps=5.0), row(1, tg_tps=None),
                        row(1, tg_tps=4.5)])
         self.assertEqual(s["decode_median"], 4.5)
+
+    def test_abort_capped_requests_are_counted_and_left_out_of_decode(self):
+        s = summarize([row(1, tg_tps=4.0, abort_capped=False),
+                       row(2, tg_tps=50.0, abort_capped=True),
+                       row(3, tg_tps=5.0, abort_capped=False)])
+        self.assertEqual((s["decode_median"], s["abort_capped"]), (4.5, 1))
+        self.assertEqual((s["ttft_median"], s["requests"]), (2, 3))
+
+    def test_rows_without_the_mark_count_as_not_abort_capped(self):
+        self.assertEqual(summarize([row(1, tg_tps=4.0)])["abort_capped"], 0)
 
     def test_empty_replay_has_no_numbers(self):
         s = summarize([row(None)])
@@ -280,6 +294,16 @@ class Table(unittest.TestCase):
         del r["mem"]["gtt_growth_mib"]
         self.assertIn("| 950 MiB | – | 4.90 tok/s |", render_table([r]).splitlines()[2])
 
+    def test_abort_capped_requests_are_noted_with_the_args(self):
+        md = render_table([result("a", "-t 6", abort_capped=1),
+                           result("b", "-t 6", abort_capped=2), result("c", "-t 6")])
+        lines = md.splitlines()
+        self.assertIn("- `a`: `-t 6` (1 client-aborted request capped at what the "
+                      "client received)", lines)
+        self.assertIn("- `b`: `-t 6` (2 client-aborted requests capped at what the "
+                      "client received)", lines)
+        self.assertIn("- `c`: `-t 6`", lines)
+
     def test_no_warning_without_spill(self):
         self.assertNotIn("WARNING", render_table([result("a", "")]))
 
@@ -403,6 +427,35 @@ class SpillVerdict(unittest.TestCase):
         self.assertEqual(spill_reasons(spilled=None, gtt_growth=700.0),
                          ["GTT grew 700 MiB during the replay (no fdinfo to tell why)"])
         self.assertEqual(spill_reasons(spilled=4.0, gtt_growth=None), [])
+
+
+class ReplayPass(unittest.TestCase):
+    """replay_session() against a local fake server: OpenCode's title request,
+    aborted by the client after 2 tokens, then an agent turn."""
+
+    FULL_DECODE_S = 50 * 0.02  # what the title request would take uncapped
+
+    def replay(self, max_tokens):
+        recs = [record(2, client_aborted=True), record(4)]
+        with tempfile.TemporaryDirectory() as d, \
+                fake_llama_server(default_tokens=50, token_delay=0.02) as (url, served), \
+                contextlib.redirect_stderr(io.StringIO()):
+            out = Path(d, "replay.jsonl")
+            rows = replay_session(url, recs, out, max_tokens, "test")
+            lines = [json.loads(l) for l in out.read_text().splitlines()]
+        return served, lines, rows
+
+    def test_uncapped_decode_pass_is_not_delayed_by_an_aborted_request(self):
+        served, lines, rows = self.replay(None)
+        self.assertEqual([s["tokens"] for s in served], [2, 50])
+        self.assertLess(served[1]["arrived"] - served[0]["arrived"], self.FULL_DECODE_S / 2)
+        self.assertEqual([l.get("abort_capped") for l in lines], [True, None])
+        self.assertEqual([r["abort_capped"] for r in rows], [True, False])
+
+    def test_capped_pass_uses_the_smaller_cap_for_aborted_requests_only(self):
+        served, lines, _ = self.replay(8)
+        self.assertEqual([s["body"]["max_tokens"] for s in served], [2, 8])
+        self.assertEqual([l.get("abort_capped") for l in lines], [True, None])
 
 
 if __name__ == "__main__":

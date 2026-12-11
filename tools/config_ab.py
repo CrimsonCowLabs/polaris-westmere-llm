@@ -32,7 +32,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from replay import replay_one
+from replay import replay_record
 from session_report import rows as report_rows
 
 
@@ -108,9 +108,11 @@ def summarize(rows):
 
     TTFT stats cover requests that produced a token; p90 is nearest-rank.
     cached_share = cached prompt tokens / all prompt tokens (cached + new).
+    decode_median leaves out requests capped because the client aborted them
+    (`abort_capped`, set by replay_session): a few tokens aren't a decode rate.
     """
     ttfts = sorted(r["ttft_s"] for r in rows if r["ttft_s"] is not None)
-    tgs = [r["tg_tps"] for r in rows if r["tg_tps"]]
+    tgs = [r["tg_tps"] for r in rows if r["tg_tps"] and not r.get("abort_capped")]
     cached = sum(r["cache_n"] or 0 for r in rows)
     new = sum(r["prompt_n"] or 0 for r in rows)
     return {
@@ -121,6 +123,7 @@ def summarize(rows):
         "ttft_total": sum(ttfts) if ttfts else None,
         "cached_share": cached / (cached + new) if cached + new else None,
         "decode_median": statistics.median(tgs) if tgs else None,
+        "abort_capped": sum(1 for r in rows if r.get("abort_capped")),
     }
 
 
@@ -255,7 +258,11 @@ def render_table(results):
     out.append("")
     for r in results:
         env = ", ".join(f"`{k}={v}`" for k, v in r.get("env", []))
-        out.append(f"- `{r['name']}`: `{r['args']}`" + (f" with env {env}" if env else ""))
+        n = (r.get("summary") or {}).get("abort_capped")
+        aborted = (f" ({n} client-aborted request{'s' if n > 1 else ''} capped at what "
+                   f"the client received)" if n else "")
+        out.append(f"- `{r['name']}`: `{r['args']}`" + (f" with env {env}" if env else "")
+                   + aborted)
     for r in results:
         if r.get("error"):
             out += ["", f"> `{r['name']}` failed: {r['error']}"]
@@ -442,15 +449,20 @@ class MemSampler:
 
 
 def replay_session(server, recs, out_path, max_tokens, label):
+    """Replay recs into out_path; return its session_report.rows(), each with
+    `abort_capped` (True if capped because the client aborted it)."""
+    capped = []
     with open(out_path, "w") as out:
         for i, rec in enumerate(recs, 1):
-            m = replay_one(server, rec, max_tokens)
-            out.write(json.dumps({"path": rec["path"], "request": rec["request"],
-                                  "metrics": m}) + "\n")
+            line = replay_record(server, rec, max_tokens)
+            capped.append(bool(line.get("abort_capped")))
+            m = line["metrics"]
+            out.write(json.dumps(line) + "\n")
             out.flush()
-            print(f"  {label} {i}/{len(recs)} ttft {(m['ttft_ms'] or 0) / 1000:.1f} s",
+            print(f"  {label} {i}/{len(recs)} ttft {(m['ttft_ms'] or 0) / 1000:.1f} s"
+                  + (" (capped: client aborted)" if line.get("abort_capped") else ""),
                   file=sys.stderr, flush=True)
-    return list(report_rows(out_path))
+    return [{**r, "abort_capped": c} for r, c in zip(report_rows(out_path), capped)]
 
 
 def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a):
