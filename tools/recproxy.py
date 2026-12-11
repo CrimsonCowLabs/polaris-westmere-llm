@@ -100,28 +100,42 @@ def make_proxy(listen, upstream, record_path):
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
             events = []
-            aborted = False
             try:
-                self.send_response_only(resp.status, resp.reason)
-                for k, v in resp.getheaders():
-                    if k.lower() not in _HOP_BY_HOP:
-                        self.send_header(k, v)
-                self.end_headers()
+                if not self._to_client(self._send_head, resp):
+                    return t_request, resp.status, events, True
                 while True:
                     line = resp.readline()
                     if not line:
                         break
                     events.append((time.monotonic(), line))
-                    self.wfile.write(line)
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                # The client hung up (e.g. OpenCode aborting its title request).
-                # Stop reading upstream; closing it lets llama-server stop too.
-                aborted = True
-                self.close_connection = True
+                    if not self._to_client(self._send_line, line):
+                        # Stop reading upstream; closing it lets llama-server stop too.
+                        return t_request, resp.status, events, True
             finally:
                 conn.close()
-            return t_request, resp.status, events, aborted
+            return t_request, resp.status, events, False
+
+        def _to_client(self, send, arg):
+            """send(arg) to the client; False if the client hung up (e.g. OpenCode
+            aborting its title request). Only client writes are caught here, so an
+            upstream reset is not mistaken for a client abort. OSError, not just
+            ConnectionError: macOS can also raise EPROTOTYPE on a dying socket."""
+            try:
+                send(arg)
+                return True
+            except OSError:
+                return False
+
+        def _send_head(self, resp):
+            self.send_response_only(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                if k.lower() not in _HOP_BY_HOP:
+                    self.send_header(k, v)
+            self.end_headers()
+
+        def _send_line(self, line):
+            self.wfile.write(line)
+            self.wfile.flush()
 
         def do_GET(self):
             self._forward(None)

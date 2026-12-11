@@ -207,13 +207,16 @@ class ClientAbort(unittest.TestCase):
         body = json.dumps(request).encode()
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):
-            client = socket.create_connection(("127.0.0.1", self.proxy.server_port))
+            client = socket.create_connection(("127.0.0.1", self.proxy.server_port),
+                                              timeout=5)
             client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
                            b"Content-Type: application/json\r\n"
                            b"Content-Length: %d\r\n\r\n" % len(body) + body)
             got = b""
             while b'"content":"x"' not in got:
-                got += client.recv(4096)
+                data = client.recv(4096)
+                self.assertTrue(data, "proxy closed before forwarding a token")
+                got += data
             client.close()
 
             deadline = time.monotonic() + 2.0
