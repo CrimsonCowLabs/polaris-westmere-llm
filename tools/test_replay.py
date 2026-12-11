@@ -5,7 +5,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from replay import replay_one, replay_record
+from replay import replay_cap, replay_one, replay_record
 
 
 @contextlib.contextmanager
@@ -73,6 +73,28 @@ class AbortedCap(unittest.TestCase):
 
     def test_aborted_before_any_token_is_capped_at_one_not_zero(self):
         self.assertEqual(self.sent(record(0, client_aborted=True))["max_tokens"], 1)
+
+    def test_aborted_request_is_capped_at_the_chunks_delivered_to_the_client(self):
+        # recproxy counted a 4th chunk it got from upstream but failed to send.
+        rec = record(4, client_aborted=True)
+        rec["metrics"]["delivered_chunks"] = 3
+        self.assertEqual(replay_cap(rec), (3, True))
+        self.assertEqual(self.sent(rec)["max_tokens"], 3)
+
+    def test_nothing_delivered_is_still_capped_at_one_not_zero(self):
+        rec = record(1, client_aborted=True)
+        rec["metrics"]["delivered_chunks"] = 0
+        self.assertEqual(replay_cap(rec), (1, True))
+
+    def test_delivered_cap_against_the_global_cap(self):
+        rec = record(4, client_aborted=True)
+        rec["metrics"]["delivered_chunks"] = 3
+        self.assertEqual(replay_cap(rec, 3), (3, False))
+        self.assertEqual(replay_cap(rec, 4), (3, True))
+
+    def test_older_aborted_records_still_cap_at_the_chunks_received(self):
+        # Recorded before delivered_chunks existed.
+        self.assertEqual(replay_cap(record(4, client_aborted=True)), (4, True))
 
     def test_completed_request_is_sent_as_before(self):
         self.assertNotIn("max_tokens", self.sent(record(3)))

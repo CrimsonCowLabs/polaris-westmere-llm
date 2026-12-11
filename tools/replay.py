@@ -19,12 +19,15 @@ from recproxy import measure_stream
 def aborted_cap(rec):
     """Generation cap for replaying a request the client aborted in the
     recording: the token chunks the client received (recproxy's
-    `completion_chunks`; one chunk is about one token for llama-server), but at
-    least 1, since `max_tokens: 0` isn't a cap to llama.cpp. None if the
-    record isn't `client_aborted`."""
+    `delivered_chunks`, or `completion_chunks` in recordings made before that
+    field existed, which also counts the chunk whose send failed; one chunk is
+    about one token for llama-server), but at least 1, since `max_tokens: 0`
+    isn't a cap to llama.cpp. None if the record isn't `client_aborted`."""
     if not rec.get("client_aborted"):
         return None
-    return max(1, (rec.get("metrics") or {}).get("completion_chunks") or 0)
+    metrics = rec.get("metrics") or {}
+    chunks = metrics.get("delivered_chunks", metrics.get("completion_chunks"))
+    return max(1, chunks or 0)
 
 
 def replay_cap(rec, max_tokens=None):

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import session_report
 from recproxy import completed, make_proxy, measure_stream
+from replay import replay_cap
 
 
 def sse(obj_json: str) -> bytes:
@@ -97,6 +98,9 @@ UPSTREAM_BODY = (
 )
 
 
+METRIC_KEYS = {"ttft_ms", "completion_chunks", "decode_tps", "server_timings"}
+
+
 class FakeLlamaServer(BaseHTTPRequestHandler):
     received = []
 
@@ -166,6 +170,7 @@ class Proxy(unittest.TestCase):
         self.assertEqual(rec["metrics"]["server_timings"], {"cache_n": 7})
         self.assertGreater(rec["metrics"]["ttft_ms"], 0)
         self.assertEqual(set(rec), {"ts", "path", "status", "request", "metrics"})
+        self.assertEqual(set(rec["metrics"]), METRIC_KEYS)
 
     def test_get_passes_through_without_recording(self):
         with urllib.request.urlopen(self.base + "/v1/models") as resp:
@@ -253,7 +258,109 @@ class ClientAbort(unittest.TestCase):
         self.assertEqual(rec["request"], request)
         self.assertEqual(rec["status"], 200)
         self.assertGreaterEqual(rec["metrics"]["completion_chunks"], 1)
+        # A plain close lets writes land in the kernel's buffer for a while, and
+        # the failed one may be a blank line rather than a token, so only the
+        # bounds are fixed here; ClientResetOnAToken pins the count.
+        self.assertGreaterEqual(rec["metrics"]["delivered_chunks"], 1)
+        self.assertLessEqual(rec["metrics"]["delivered_chunks"],
+                             rec["metrics"]["completion_chunks"])
         self.assertGreater(rec["metrics"]["ttft_ms"], 0)
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+
+DELIVERED = 3
+
+
+class GatedLlamaServer(BaseHTTPRequestHandler):
+    """Streams DELIVERED token chunks, waits until told to go on, then streams
+    token lines with no blank lines between them (so every line the proxy
+    relays from then on is a token chunk) until the proxy hangs up."""
+    go_on = threading.Event()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            self.wfile.write(ROLE + b"\n")
+            for _ in range(DELIVERED):
+                self.wfile.write(tok("x") + b"\n")
+            self.wfile.flush()
+            GatedLlamaServer.go_on.wait(5.0)
+            for _ in range(500):
+                self.wfile.write(tok("y"))
+                self.wfile.flush()
+                time.sleep(0.005)
+        except OSError:
+            pass
+
+    def log_message(self, *args):
+        pass
+
+
+class ClientResetOnAToken(unittest.TestCase):
+    """The client is gone (it reset the connection) when the proxy tries to
+    send it a token chunk: that chunk was received from upstream but never
+    delivered, so the record counts it in `completion_chunks` but not in
+    `delivered_chunks`.
+
+    No timing assumptions: the client resets (SO_LINGER 0, so an RST rather
+    than a FIN) only after reading every byte of DELIVERED whole token chunks,
+    and only then does the upstream go on, sending nothing but token lines.
+    However long the RST takes to reach the proxy's socket (writes before it
+    lands still succeed), the send that fails is therefore a token chunk, so
+    delivered is exactly received - 1, and at least DELIVERED."""
+
+    REQUEST = {"model": "gpt-oss-20b", "stream": True,
+               "messages": [{"role": "user", "content": "title?"}]}
+
+    def setUp(self):
+        GatedLlamaServer.go_on = threading.Event()
+        self.upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), GatedLlamaServer))
+        self.record = Path(tempfile.mkdtemp()) / "session.jsonl"
+        up = "http://127.0.0.1:%d" % self.upstream.server_port
+        self.proxy = serve(make_proxy(("127.0.0.1", 0), up, self.record))
+
+    def tearDown(self):
+        GatedLlamaServer.go_on.set()
+        for s in (self.proxy, self.upstream):
+            s.shutdown()
+            s.server_close()
+
+    def test_the_token_chunk_whose_send_failed_is_not_counted_as_delivered(self):
+        body = json.dumps(self.REQUEST).encode()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            client = socket.create_connection(("127.0.0.1", self.proxy.server_port),
+                                              timeout=5)
+            client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                           b"Content-Type: application/json\r\n"
+                           b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            got = b""
+            while got.count(tok("x") + b"\n") < DELIVERED:
+                data = client.recv(4096)
+                self.assertTrue(data, "proxy closed before forwarding the tokens")
+                got += data
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            client.close()
+            GatedLlamaServer.go_on.set()
+
+            deadline = time.monotonic() + 2.0
+            while not (self.record.exists() and self.record.read_text()):
+                self.assertLess(time.monotonic(), deadline, "no record written")
+                time.sleep(0.02)
+
+        records = [json.loads(l) for l in self.record.read_text().splitlines()]
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertTrue(rec["client_aborted"])
+        self.assertEqual(set(rec["metrics"]), METRIC_KEYS | {"delivered_chunks"})
+        delivered = rec["metrics"]["delivered_chunks"]
+        self.assertGreaterEqual(delivered, DELIVERED)
+        self.assertEqual(rec["metrics"]["completion_chunks"], delivered + 1)
+        # Replay caps this very record at what was delivered.
+        self.assertEqual(replay_cap(rec), (delivered, True))
         self.assertNotIn("Traceback", stderr.getvalue())
 
 
@@ -358,6 +465,7 @@ class UpstreamFailure(unittest.TestCase):
     def assert_upstream_failed(self, rec, stderr):
         self.assertTrue(rec["upstream_failed"])
         self.assertNotIn("client_aborted", rec)
+        self.assertEqual(set(rec["metrics"]), METRIC_KEYS)
         self.assertFalse(completed(rec))
         self.assertNotIn("Traceback", stderr)
 
@@ -370,6 +478,7 @@ class UpstreamFailure(unittest.TestCase):
     def test_a_chunked_stream_that_ends_properly_is_not_marked(self):
         rec, stderr = self.stream("chunked_end")
         self.assertEqual(set(rec), {"ts", "path", "status", "request", "metrics"})
+        self.assertEqual(set(rec["metrics"]), METRIC_KEYS)
         self.assertTrue(completed(rec))
         self.assertNotIn("Traceback", stderr)
 
@@ -453,6 +562,7 @@ class UpstreamUnreachable(unittest.TestCase):
         self.assertEqual(rec["request"], self.REQUEST)
         self.assertEqual(rec["path"], "/v1/chat/completions")
         self.assertEqual(rec["metrics"]["completion_chunks"], 0)
+        self.assertEqual(set(rec["metrics"]), METRIC_KEYS)
         self.assertIsNone(rec["metrics"]["ttft_ms"])
         self.assertFalse(completed(rec))
         self.assertEqual(stderr, "")

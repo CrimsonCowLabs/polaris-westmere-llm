@@ -4,7 +4,9 @@ Sits between a client (OpenCode) and llama-server, passes every byte through
 unchanged, and appends one JSONL record per POST: the request body (for replay)
 plus client-side TTFT / decode rate and llama-server's own timings. A POST whose
 client hung up mid-response is still recorded, with what arrived before the
-hang-up and `"client_aborted": true`; the upstream request is closed then.
+hang-up and `"client_aborted": true`, plus `metrics.delivered_chunks`: the token
+chunks whose send to the client did not fail (`completion_chunks` also counts
+the one whose send did). The upstream request is closed then.
 Likewise a POST whose upstream dropped the connection mid-response is recorded
 with what arrived before the failure and `"upstream_failed": true`; the client's
 connection is then closed. One that failed before the response started (refused,
@@ -92,6 +94,16 @@ def _cut_short(resp) -> bool:
     return bool(resp.length)
 
 
+def _delivered_chunks(events) -> int:
+    """Token chunks a client that hung up was sent, given _forward()'s events
+    for its request: all but the last line, whose send to the client failed.
+    "Delivered" means only that the write to the client did not fail: a write
+    to a dying socket can still succeed into the kernel's buffer and never be
+    read, so this can be high, but it never counts the chunk whose send
+    failed."""
+    return measure_stream(events[:-1], 0.0)["completion_chunks"]
+
+
 def completed(record) -> bool:
     """Whether a recorded request got its whole response: not an HTTP error
     and not cut short by the client hanging up or the upstream failing.
@@ -114,7 +126,9 @@ def make_proxy(listen, upstream, record_path):
             """Relay one request. Returns (t_request, status, events, outcome);
             outcome is None, "client_aborted" or "upstream_failed". status is
             None if the upstream failed before sending one; the client then
-            gets a 502 from the proxy."""
+            gets a 502 from the proxy. On "client_aborted", events is empty
+            (sending the headers failed) or ends with the line whose send
+            failed."""
             conn = http.client.HTTPConnection(up.hostname, up.port, timeout=3600)
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in _HOP_BY_HOP and k.lower() != "host"}
@@ -188,6 +202,8 @@ def make_proxy(listen, upstream, record_path):
                 del record["status"]
             if outcome:  # metrics cover only what arrived before the cut-off
                 record[outcome] = True
+            if outcome == "client_aborted":
+                record["metrics"]["delivered_chunks"] = _delivered_chunks(events)
             with lock, record_path.open("a") as f:
                 f.write(json.dumps(record) + "\n")
 
