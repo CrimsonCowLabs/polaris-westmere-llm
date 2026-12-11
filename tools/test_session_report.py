@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from session_report import first_turn, main
+from session_report import first_turn, history_rewrites, main
 
 
 def rec(ttft_ms, prompt_ms, tools=True):
@@ -61,6 +61,43 @@ class FirstTurn(unittest.TestCase):
         self.assertIsNone(ft["wait_s"])
 
 
+def turn(*messages, tools=True):
+    request = {"messages": [{"role": r, "content": c} for r, c in messages]}
+    if tools:
+        request["tools"] = [{"type": "function", "function": {"name": "bash"}}]
+    return {"path": "/v1/chat/completions", "request": request, "metrics": {}}
+
+
+SYS = ("system", "You are opencode.")
+
+
+class HistoryRewrites(unittest.TestCase):
+    def test_a_session_that_only_appends_has_no_rewrites(self):
+        self.assertEqual(history_rewrites([
+            turn(SYS, ("user", "add --since")),
+            turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran")),
+        ]), [])
+
+    def test_a_summary_replacing_earlier_turns_is_a_rewrite(self):
+        before = turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran"))
+        compacted = turn(SYS, ("user", "Summary: added --since"), ("user", "continue"))
+        self.assertEqual(history_rewrites([before, compacted]),
+                         [{"index": 2, "shared": 1, "previous": 4}])
+
+    def test_side_requests_without_tools_are_not_part_of_the_conversation(self):
+        # OpenCode's title and compaction-summary requests carry no tools and
+        # their own system prompt; the agent conversation resumes after them.
+        title = turn(("system", "Generate a title."), ("user", "add --since"), tools=False)
+        first = turn(SYS, ("user", "add --since"))
+        before = turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran"))
+        summarize = turn(("system", "You are a context summarization agent."),
+                         ("user", "Here is the conversation so far: ..."), tools=False)
+        compacted = turn(SYS, ("user", "What did we do so far?"), ("assistant", "## Objective"),
+                         ("user", "Continue if you have next steps"))
+        self.assertEqual(history_rewrites([title, first, before, summarize, compacted]),
+                         [{"index": 5, "shared": 1, "previous": 4}])
+
+
 class Report(unittest.TestCase):
     def report(self, records):
         with tempfile.TemporaryDirectory() as d:
@@ -75,6 +112,16 @@ class Report(unittest.TestCase):
         out = self.report([TITLE, PHASE0_FIRST_TURN])
         self.assertIn("\n\nfirst turn #2: TTFT 128.6 s, prefill 66.1 s, wait 62.6 s (+95%)\n",
                       out)
+
+    def test_lists_each_history_rewrite(self):
+        before = turn(SYS, ("user", "add --since"), ("assistant", "ok"), ("tool", "ran"))
+        compacted = turn(SYS, ("user", "Summary: added --since"), ("user", "continue"))
+        self.assertIn("\nhistory rewrites: #2 (keeps 1 of 4 messages)\n",
+                      self.report([before, compacted]))
+
+    def test_says_when_the_session_only_appends(self):
+        self.assertIn("\nhistory rewrites: none\n",
+                      self.report([turn(SYS), turn(SYS, ("user", "hi"))]))
 
     def test_no_first_turn_line_without_an_agent_turn(self):
         self.assertNotIn("first turn", self.report([TITLE]))

@@ -1,6 +1,7 @@
 """Summarize a recorded/replayed session JSONL: one row per request,
 then the first agent turn's TTFT against its own prefill time (how long it
-waited for the server, e.g. behind OpenCode's title request).
+waited for the server, e.g. behind OpenCode's title request), then every request
+that rewrote the conversation instead of appending to it (context compaction).
 
     python3 tools/session_report.py bench-results/sessions/phase0-baseline.jsonl
 """
@@ -54,13 +55,43 @@ def first_turn(records):
     return None
 
 
+def history_rewrites(records):
+    """Agent requests whose messages don't start with the previous agent
+    request's messages, i.e. the client rewrote history (OpenCode's context
+    compaction replaces earlier turns with a summary) instead of appending.
+
+    Agent requests are the ones carrying `tools`. Side requests without tools
+    (OpenCode's title and compaction-summary requests, each with its own
+    system prompt) are skipped, so the conversation is compared across them.
+    One entry per rewrite: its 1-based index, how many leading messages it
+    shares with the previous agent request, and how many that request had.
+    """
+    out, prev = [], None
+    for i, rec in enumerate(records, 1):
+        request = rec.get("request")
+        if not isinstance(request, dict) or not request.get("tools"):
+            continue
+        cur = request.get("messages") or []
+        if prev is not None:
+            shared = 0
+            for a, b in zip(prev, cur):
+                if a != b:
+                    break
+                shared += 1
+            if shared < len(prev):
+                out.append({"index": i, "shared": shared, "previous": len(prev)})
+        prev = cur
+    return out
+
+
 def fmt(v, spec):
     return format(v, spec) if isinstance(v, (int, float)) else "-"
 
 
 def main(path):
     with open(path) as f:
-        ft = first_turn([json.loads(line) for line in f])
+        records = [json.loads(line) for line in f]
+    ft = first_turn(records)
     rs = list(rows(path))
     print("| # | TTFT s | cached | new prompt | prefill t/s | gen tok | decode t/s |")
     print("|--:|--:|--:|--:|--:|--:|--:|")
@@ -79,6 +110,10 @@ def main(path):
         print(f"\nfirst turn #{ft['index']}: TTFT {fmt(ft['ttft_s'], '.1f')} s, "
               f"prefill {fmt(ft['prompt_s'], '.1f')} s, wait {fmt(ft['wait_s'], '.1f')} s "
               f"({fmt(share, '+.0f')}%)")
+    rw = history_rewrites(records)
+    print("\nhistory rewrites: " + (", ".join(
+        f"#{r['index']} (keeps {r['shared']} of {r['previous']} messages)" for r in rw)
+        or "none"))
 
 
 if __name__ == "__main__":
