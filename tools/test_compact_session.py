@@ -1,7 +1,12 @@
+import contextlib
+import io
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from compact_session import (CONTINUE, RECAP, compacted_request, compaction_request,
-                             deltas, transcript)
+                             deltas, main, transcript)
 from session_report import history_rewrites
 
 # Captured from OpenCode 1.19.6 (deny-all permissions, context limit lowered so
@@ -99,6 +104,46 @@ class Deltas(unittest.TestCase):
     def test_refuses_a_session_that_rewrites_history(self):
         with self.assertRaises(ValueError):
             deltas([agent(TURN1_USER), agent(TURN2_USER)])
+
+
+class BuildSession(unittest.TestCase):
+    A = {"role": "assistant", "content": "ok"}
+    T = {"role": "tool", "tool_call_id": "a", "content": "ran"}
+
+    def run_main(self, *args):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            failed = dict(agent(TURN1_USER, self.A), status=500)
+            (d / "s.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+                agent(TURN1_USER), failed, agent(TURN1_USER, self.A)]))
+            (d / "donor.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+                agent(TURN2_USER), agent(TURN2_USER, self.A),
+                agent(TURN2_USER, self.A, self.T)]))
+            (d / "summary.txt").write_text("## Objective\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                main(["--session", str(d / "s.jsonl"), "--continue-from", str(d / "donor.jsonl"),
+                      "--summary-file", str(d / "summary.txt"), "--out", str(d / "out.jsonl"),
+                      *args])
+            return [json.loads(l) for l in (d / "out.jsonl").read_text().splitlines()]
+
+    def test_compacts_after_the_nth_good_agent_request_and_appends_the_deltas(self):
+        out = self.run_main("--at", "2", "--deltas", "2-3")
+        self.assertEqual(len(out), 2 + 1 + 1 + 2)
+        self.assertEqual(out[1]["request"]["messages"][-1], self.A)  # the 500 is skipped
+        self.assertNotIn("tools", out[2]["request"])
+        self.assertEqual(out[3]["request"]["messages"][1:],
+                         [{"role": "user", "content": RECAP},
+                          {"role": "assistant", "content": "## Objective"},
+                          {"role": "user", "content": CONTINUE}])
+        self.assertEqual(out[5]["request"]["messages"][4:], [self.A, self.T])
+        self.assertEqual(history_rewrites(out), [{"index": 4, "shared": 1, "previous": 3}])
+
+    def test_rejects_a_compaction_point_or_delta_range_outside_the_recordings(self):
+        for args in (["--at", "3", "--deltas", "2-3"], ["--at", "0", "--deltas", "2-3"],
+                     ["--at", "1", "--deltas", "1-3"], ["--at", "1", "--deltas", "2-4"]):
+            with self.subTest(args=args), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.run_main(*args)
 
 
 if __name__ == "__main__":

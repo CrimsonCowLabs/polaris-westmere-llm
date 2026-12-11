@@ -32,6 +32,8 @@ import copy
 import json
 import urllib.request
 
+from recproxy import _parse_sse_line
+
 SUMMARY_SYSTEM = (
     "You are a context summarization agent. You are given a conversation between a user "
     "and an agent. Your goal is to produce a structured summary matching the format "
@@ -168,11 +170,13 @@ def summarize(server, request):
     parts = []
     with urllib.request.urlopen(req, timeout=3600) as resp:
         for line in resp:
-            if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]":
-                continue
-            for choice in json.loads(line[6:]).get("choices") or []:
+            chunk = _parse_sse_line(line)
+            for choice in (chunk or {}).get("choices") or []:
                 parts.append((choice.get("delta") or {}).get("content") or "")
-    return "".join(parts).strip()
+    summary = "".join(parts).strip()
+    if not summary:
+        raise RuntimeError("the model wrote no summary (all reasoning, or cut off)")
+    return summary
 
 
 def _load(path):
@@ -189,14 +193,23 @@ def main(argv=None):
     ap.add_argument("--next-user", help="the user message that arrives before compaction")
     ap.add_argument("--continue-from", required=True, help="recording to take deltas from")
     ap.add_argument("--deltas", required=True, metavar="FIRST-LAST",
-                    help="requests of --continue-from whose deltas to append")
+                    help="requests of --continue-from whose deltas to append, numbered "
+                         "over every record in that file; the range (and the request "
+                         "before it) must be agent requests that only append")
     ap.add_argument("--server", help="llama-server that writes the summary")
     ap.add_argument("--summary-file", help="use this summary instead of asking --server")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     if not (a.server or a.summary_file):
         ap.error("need --server or --summary-file")
-    agents = [r for r in _load(a.session) if r["request"].get("tools")]
+    agents = [r for r in _load(a.session)
+              if r["request"].get("tools") and r.get("status", 200) == 200]
+    if not 1 <= a.at <= len(agents):
+        ap.error(f"--at must be 1..{len(agents)} (agent requests in --session)")
+    first, last_n = (int(x) for x in a.deltas.split("-"))
+    donor = _load(a.continue_from)
+    if not 2 <= first <= last_n <= len(donor):
+        ap.error(f"--deltas must be FIRST-LAST with 2 <= FIRST <= LAST <= {len(donor)}")
     base = [{"path": r["path"], "request": r["request"]} for r in agents[:a.at]]
     last = base[-1]["request"]
     extra = []
@@ -211,8 +224,6 @@ def main(argv=None):
             summary = f.read().strip()
     else:
         summary = summarize(a.server, summary_req)
-    first, last_n = (int(x) for x in a.deltas.split("-"))
-    donor = _load(a.continue_from)
     tail = deltas(donor[first - 2:last_n])  # request k's delta is relative to k-1
     out = base + [{"path": base[-1]["path"], "request": summary_req}]
     req = compacted_request(last, summary)
