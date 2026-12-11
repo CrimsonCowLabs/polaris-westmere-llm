@@ -11,6 +11,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import session_report
 from recproxy import completed, make_proxy, measure_stream
 
 
@@ -371,6 +372,113 @@ class UpstreamFailure(unittest.TestCase):
         self.assertEqual(set(rec), {"ts", "path", "status", "request", "metrics"})
         self.assertTrue(completed(rec))
         self.assertNotIn("Traceback", stderr)
+
+
+def free_port():
+    """A local port nothing listens on: bound once, then released."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class HangUpBeforeHeaders(BaseHTTPRequestHandler):
+    """Reads the request, then ends its side of the connection without sending
+    a response (llama-server crashing on a request). Notes whether the proxy
+    then closed its side too, rather than leaving the connection open."""
+    proxy_closed = threading.Event()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.connection.shutdown(socket.SHUT_WR)
+        self.connection.settimeout(2.0)
+        try:
+            if self.connection.recv(1) == b"":
+                HangUpBeforeHeaders.proxy_closed.set()
+        except OSError:
+            pass
+        self.close_connection = True
+
+    def log_message(self, *args):
+        pass
+
+
+class UpstreamUnreachable(unittest.TestCase):
+    """llama-server can't be reached, or drops the connection before sending
+    response headers: the proxy must still record the request, marked as an
+    upstream failure, and answer the client with a 502."""
+
+    REQUEST = {"model": "gpt-oss-20b", "stream": True,
+               "messages": [{"role": "user", "content": "hi"}]}
+
+    def start_proxy(self, upstream_port):
+        self.record = Path(tempfile.mkdtemp()) / "session.jsonl"
+        self.proxy = serve(make_proxy(("127.0.0.1", 0),
+                                      "http://127.0.0.1:%d" % upstream_port, self.record))
+        self.addCleanup(self.proxy.server_close)
+        self.addCleanup(self.proxy.shutdown)
+
+    def post(self):
+        """POST REQUEST through the proxy; return the client's status line,
+        the record, and what the proxy wrote to stderr."""
+        body = json.dumps(self.REQUEST).encode()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            client = socket.create_connection(("127.0.0.1", self.proxy.server_port),
+                                              timeout=5)
+            client.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
+                           b"Content-Type: application/json\r\n"
+                           b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            got = b""
+            while data := client.recv(4096):  # the proxy closes it (HTTP/1.0)
+                got += data
+            client.close()
+
+            deadline = time.monotonic() + 2.0
+            while not (self.record.exists() and self.record.read_text()):
+                self.assertLess(time.monotonic(), deadline, "no record written")
+                time.sleep(0.02)
+
+        records = [json.loads(l) for l in self.record.read_text().splitlines()]
+        self.assertEqual(len(records), 1)
+        return got.split(b"\r\n", 1)[0], records[0], stderr.getvalue()
+
+    def assert_upstream_failed_before_response(self, status_line, rec, stderr):
+        self.assertEqual(status_line.split()[1:2], [b"502"])
+        self.assertTrue(rec["upstream_failed"])
+        self.assertNotIn("client_aborted", rec)
+        # No upstream status: the 502 is the proxy's own answer, not llama-server's.
+        self.assertNotIn("status", rec)
+        self.assertEqual(rec["request"], self.REQUEST)
+        self.assertEqual(rec["path"], "/v1/chat/completions")
+        self.assertEqual(rec["metrics"]["completion_chunks"], 0)
+        self.assertIsNone(rec["metrics"]["ttft_ms"])
+        self.assertFalse(completed(rec))
+        self.assertEqual(stderr, "")
+
+    def test_a_refused_upstream_is_recorded_as_upstream_failed(self):
+        self.start_proxy(free_port())
+        self.assert_upstream_failed_before_response(*self.post())
+
+    def test_an_upstream_that_closes_before_its_headers_is_upstream_failed(self):
+        HangUpBeforeHeaders.proxy_closed = threading.Event()
+        upstream = serve(ThreadingHTTPServer(("127.0.0.1", 0), HangUpBeforeHeaders))
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        self.start_proxy(upstream.server_port)
+        self.assert_upstream_failed_before_response(*self.post())
+        self.assertTrue(HangUpBeforeHeaders.proxy_closed.wait(2.0),
+                        "proxy left the upstream connection open")
+
+    def test_the_session_report_counts_it_as_an_upstream_failure(self):
+        self.start_proxy(free_port())
+        self.post()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            session_report.main(str(self.record))
+        self.assertIn("\nrequests 0 (1 excluded: 1 upstream failure) · ", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

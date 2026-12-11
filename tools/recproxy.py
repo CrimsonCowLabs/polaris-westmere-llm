@@ -7,7 +7,9 @@ client hung up mid-response is still recorded, with what arrived before the
 hang-up and `"client_aborted": true`; the upstream request is closed then.
 Likewise a POST whose upstream dropped the connection mid-response is recorded
 with what arrived before the failure and `"upstream_failed": true`; the client's
-connection is then closed.
+connection is then closed. One that failed before the response started (refused,
+or dropped before the headers) is recorded the same way, with no chunks and no
+"status" (llama-server sent none), and the client gets a 502 from the proxy.
 
     python3 tools/recproxy.py --listen 127.0.0.1:8081 \\
         --upstream http://127.0.0.1:8080 --record sessions/run1.jsonl
@@ -19,6 +21,7 @@ import json
 import threading
 import time
 import urllib.parse
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -92,7 +95,7 @@ def _cut_short(resp) -> bool:
 def completed(record) -> bool:
     """Whether a recorded request got its whole response: not an HTTP error
     and not cut short by the client hanging up or the upstream failing.
-    Replays carry no status."""
+    Replays carry no status, nor do upstream failures before the response."""
     return (record.get("status", 200) == 200 and not record.get("client_aborted")
             and not record.get("upstream_failed"))
 
@@ -109,15 +112,22 @@ def make_proxy(listen, upstream, record_path):
 
         def _forward(self, body):
             """Relay one request. Returns (t_request, status, events, outcome);
-            outcome is None, "client_aborted" or "upstream_failed"."""
+            outcome is None, "client_aborted" or "upstream_failed". status is
+            None if the upstream failed before sending one; the client then
+            gets a 502 from the proxy."""
             conn = http.client.HTTPConnection(up.hostname, up.port, timeout=3600)
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in _HOP_BY_HOP and k.lower() != "host"}
             t_request = time.monotonic()
-            conn.request(self.command, self.path, body=body, headers=headers)
-            resp = conn.getresponse()
             events = []
             try:
+                try:
+                    conn.request(self.command, self.path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                except (OSError, http.client.HTTPException):
+                    # Refused, reset, or closed before the response headers.
+                    self._to_client(self.send_error, HTTPStatus.BAD_GATEWAY)
+                    return t_request, None, events, "upstream_failed"
                 if not self._to_client(self._send_head, resp):
                     return t_request, resp.status, events, "client_aborted"
                 while True:
@@ -174,6 +184,8 @@ def make_proxy(listen, upstream, record_path):
             record = {"ts": wall, "path": self.path, "status": status,
                       "request": request,
                       "metrics": measure_stream(events, t_request)}
+            if status is None:  # llama-server never answered; the client got a 502
+                del record["status"]
             if outcome:  # metrics cover only what arrived before the cut-off
                 record[outcome] = True
             with lock, record_path.open("a") as f:

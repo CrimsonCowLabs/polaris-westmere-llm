@@ -82,6 +82,18 @@ class AbortedCap(unittest.TestCase):
         self.assertNotIn("max_tokens", self.sent(record(3, upstream_failed=True)))
         self.assertEqual(self.sent(record(3, upstream_failed=True), 8)["max_tokens"], 8)
 
+    def test_upstream_failure_before_the_response_is_replayed_in_full(self):
+        # recproxy's record when llama-server never answered: no status, no chunks.
+        rec = dict(record(0, upstream_failed=True), metrics={
+            "ttft_ms": None, "completion_chunks": 0, "decode_tps": None,
+            "server_timings": None})
+        del rec["status"]
+        self.assertNotIn("max_tokens", self.sent(rec))
+        with fake_llama_server() as (url, _):
+            out = replay_record(url, rec)
+        self.assertEqual(out["metrics"]["completion_chunks"], 5)
+        self.assertNotIn("abort_capped", out)
+
     def test_request_body_is_otherwise_the_recorded_one_streamed(self):
         body = self.sent(record(3, client_aborted=True))
         self.assertEqual(body, {"messages": [{"role": "user", "content": "hi"}],
