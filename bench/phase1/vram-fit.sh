@@ -11,6 +11,8 @@
 #   e.g. bench/phase1/vram-fit.sh bench-results/vram-fit 'q8-ub1024-n11|-ctk q8_0 -ctv q8_0 -ub 1024 --n-cpu-moe 11'
 # Env: PROMPT_TOKENS (approx. prompt length, default 16000), PROMPT_FILE (text to
 # cut it from; default the llama.cpp docs and sources, repeated as needed).
+# VRAM use keeps growing with context depth, so confirm a candidate near full
+# context too: PROMPT_TOKENS=56000 is ~61k tokens of the default text (#15).
 set -euo pipefail
 OUT=${1:?usage: vram-fit.sh OUT_DIR 'NAME|OVERRIDES' ...}; shift
 SERVER=${LLAMA_SERVER:-$HOME/src/llama.cpp/build/bin/llama-server}

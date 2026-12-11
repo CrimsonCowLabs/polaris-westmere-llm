@@ -298,3 +298,192 @@ first-load time improves.
 3.8 tok/s, warm-turn TTFT is unchanged, and it's a pure runtime flag. The mask is
 host-specific: it assumes CPUs 0–11 are distinct physical cores (`lscpu -e`). No
 `--numa` (a no-op with one node), no `-tb`, and `--load-mode none` stays.
+
+## Freeing VRAM for more expert layers on the GPU (#15)
+
+Each expert layer moved from the CPU to the GPU raised decode by ~0.3–0.6 tok/s in Phase 0,
+and one layer's experts take 404 MiB of VRAM. The levers are the KV cache type (q8_0 halves
+the 1.5 GiB of f16 KV), the ubatch (the compute buffer scales with it) and `--n-cpu-moe`.
+Baseline: the #14 service config (`deploy/llama-server.env.example`) without the two
+chat-template flags (no effect on speed or memory; the template file isn't on the host), with
+`GGML_OP_OFFLOAD_MIN_BATCH=4`. The same applies to every config below.
+
+### KV cache type: KL divergence vs f16 KV
+
+Flash attention is already on: `-fa auto` resolves to enabled on Vulkan/Polaris at `0bc838c`
+("Flash Attention enabled" in the server log), so quantizing V needs no `-fa` change, and K-only
+and V-only were measured as well. Stock `llama-perplexity` with
+`-b 2048 -ub 512 -ngl 99 --n-cpu-moe 16 -t 12 -C 0xfff --cpu-strict 1 --load-mode none`
+(the KV type is the only difference between runs). f16-KV logits were saved with
+`--kl-divergence-base`, then each variant ran `--kl-divergence`; `tools/kld_report.py` builds the
+table and applies the gate.
+
+Corpora:
+- **Code** (the gate corpus): llama.cpp's own `src/*.cpp` and `src/*.h` at `0bc838c`,
+  concatenated in `git ls-files` order (5.25 MB). 8k context, 10 chunks; the second 4k
+  tokens of each chunk are scored (41k tokens). f16 PPL 2.53.
+- **wikitext-2 test**: `wikitext-2-raw-v1.zip` from the URL in llama.cpp's
+  `scripts/get-wikitext-2.sh` (extracted with Python's `zipfile`, as the host has no `unzip`).
+  4k context, 16 chunks. gpt-oss is a chat model and scores raw wikitext badly, and worse as
+  the context grows (PPL ~200–540 at 512 tokens, 1488 at 4k, ~26 000 at 8k, the same with
+  flash attention on or off). Its top-1 and PPL figures are noisy even for the control,
+  so it's reported for reference only.
+
+Code corpus, vs f16 KV:
+
+| KV | mean KLD | 99% KLD | max KLD | same top p | PPL(Q)/PPL(base) | gate |
+|---|--:|--:|--:|--:|--:|---|
+| f16, repeat run | 0.000000 | 0.0000 | 0.000 | 100.00% | 1.0000 | pass |
+| f16, `-fa off` (control) | 0.0083 ± 0.0006 | 0.126 | 8.58 | 98.88 ± 0.05% | 0.9981 ± 0.0009 | pass |
+| **q8_0 K + V** | **0.0342 ± 0.0014** | 0.810 | 14.88 | **97.03 ± 0.08%** | **1.0135 ± 0.0019** | **fail** |
+| q8_0 K, f16 V | 0.0332 ± 0.0014 | 0.793 | 12.81 | 97.19 ± 0.08% | 1.0120 ± 0.0019 | fail |
+| f16 K, q8_0 V | 0.0174 ± 0.0009 | 0.349 | 8.38 | 98.04 ± 0.07% | 0.9960 ± 0.0013 | fail (KLD) |
+
+wikitext-2 (reference): q8_0 K + V gives mean KLD 0.0345 ± 0.0008, same top p 89.96%, and a
+PPL ratio of 1.0140. The `-fa off` control gives 0.0085, 96.30% and 1.0093.
+
+- The runs are deterministic (the repeat gives KLD 0 to within the uint16 log-prob storage),
+  so every non-zero KLD is the variant's own numerics.
+- **q8_0 KV loses quality on this model.** The median token barely moves (median KLD
+  0.0001), but the tail does: 1% of tokens have KLD > 0.8, and the top-1 prediction changes
+  on 3% of them, four times as far from f16 as the flash-attention control. Most of the damage
+  comes from K. V alone does half as much, but it's still twice the control.
+- **The gate, and how it was set.** Before any run, the gate was set at mean KLD ≤ 0.005,
+  same top p ≥ 97% and PPL ratio ≤ 1.005, from llama.cpp's published KLD for near-lossless
+  weight quants (q6_K). The first control, f16 KV with flash attention off, failed it:
+  mean KLD 0.0083. Swapping the attention kernel is a change we already ship (`-fa auto`),
+  so a gate it fails sits below this setup's noise floor. The gate was recalibrated to
+  just past that control: **mean KLD ≤ 0.01, same top p ≥ 98%, PPL ratio ≤ 1.005, on the
+  code corpus** (`tools/kld_report.py` `GATE`, plan Decisions). q8_0 fails both versions,
+  in all three variants, so the recalibration doesn't change the outcome.
+
+**KV stays f16.**
+
+### VRAM fit: ubatch × `--n-cpu-moe`
+
+`bench/phase1/vram-fit.sh` starts a standalone server per config, reads the device line of
+the VRAM breakdown llama-server logs once loaded (model + KV + compute), then prefills one
+16k-token prompt cold (`cache_prompt: false`) while sampling device VRAM and GTT (amdgpu sysfs)
+and the server's fdinfo gap (`amd-requested-vram` − `drm-memory-vram`).
+
+| config | model + KV + compute (MiB) | peak VRAM | GTT growth | fdinfo gap | prefill t/s | fits |
+|---|--:|--:|--:|--:|--:|---|
+| f16, ub 2048, n 14 (before) | 5286 + 1590 + 692 | 7679 | 3 | 0 | 197.7 | yes |
+| f16, ub 2048, n 13 | 5691 + 1590 + 692 | 8084 | 4 | 0 | 200.1 | at 16k only (spills by 61k, below) |
+| f16, ub 2048, n 12 | 6095 + 1590 + 692 | 7798 | 3 | **692** | 29.1 | spill |
+| f16, ub 1024, n 13 | 5691 + 1566 + 411 | 7778 | 3 | 0 | 176.6 | yes |
+| f16, ub 1024, n 12 | 6095 + 1566 + 411 | 8162 | 35 | 32 | 135.6 | spill (marginal) |
+| f16, ub 1024, n 11 | 6500 + 1566 + 411 | 8162 | 35 | 443 | 25.7 | spill |
+| f16, ub 512, n 12 | 6095 + 1554 + 272 | 8032 | 3 | 0 | 142.2 | yes |
+| f16, ub 512, n 11 | 6500 + 1554 + 272 | 8165 | 35 | 304 | 23.3 | spill |
+| q8_0, ub 2048, n 12 | 6095 + 845 + 692 | 7745 | 2 | 0 | 201.1 | yes (fails KL gate) |
+| q8_0, ub 1024, n 11 | 6500 + 832 + 411 | 7856 | 2 | 0 | 182.2 | yes (fails KL gate) |
+
+- The device has 8192 MiB, and ~77 MiB is in use before the server starts. At this 16k
+  depth, model + KV + compute of 7973 MiB (n 13, ub 2048) fits, and 8072 MiB (n 12, ub 1024)
+  spills. Deeper contexts need more (next sections).
+- Halving the ubatch frees 305 MiB (2048 → 1024: compute 281, SWA KV padding 24) and then
+  151 MiB (→ 512). Each step is less than one expert layer (404 MiB). At 16k, ub 1024 fits
+  nothing ub 2048 doesn't (both fit n 13 and spill at n 12). ub 512 is the only way to
+  reach n 12 with f16, and it costs 29% of cold prefill speed.
+- q8_0 would have fit n 12 at ub 2048 (and n 11 at ub 1024), but it fails the KL gate.
+
+### Spill detection with `--load-mode none`
+
+With the CPU experts in a pinned `Vulkan_Host` buffer, GTT starts at 5.2–6.6 GiB, so peak GTT
+says nothing about spills. `tools/config_ab.py` now also records the GTT level 2 s after
+`/health` and the growth above it ("GTT growth" column).
+
+- **The fdinfo gap is the check that works.** It flags every spill above: 692 MiB for
+  f16 / ub 2048 / n 12, which prefills at 29 t/s, and 32 MiB for the marginal ub 1024 / n 12.
+  It is 0 for every config that fits.
+- **GTT growth during a replay is not a spill signal.** Over the Phase 0 replay, every
+  config grew GTT by the same ~594 MiB, the fitting n 14 baseline included, with a 0 MiB
+  fdinfo gap. The buffers were requested as GTT, most likely host-side copies for the
+  prompt cache: the single-prompt screen above, with the cache off, grew 2–4 MiB. A spill
+  that exists from load doesn't grow GTT either (f16 / ub 2048 / n 12: +3 MiB, gap 692 MiB).
+- So `config_ab.py` uses the fdinfo gap whenever amdgpu reports it, and falls back to GTT
+  growth (> 16 MiB) only without it.
+- Confirmed through the harness: f16 / ub 2048 / `--n-cpu-moe 12` on the session's first 2
+  requests is flagged with "692 MiB of VRAM buffers placed in GTT", and its cold
+  9.6k-token first turn takes 34.1 s.
+
+### Full-session A/B, round 1
+
+`tools/config_ab.py` on the Phase 0 session (20 requests, decode pass on the first 3), every
+config with `GGML_OP_OFFLOAD_MIN_BATCH=4`. The two candidates are the configs that fit
+one or two more layers in the 16k screen:
+
+| Config | TTFT median | p90 | max | total | warm median | warm total | peak VRAM | fdinfo gap | decode |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| `--n-cpu-moe 14` (before) | 7.4 s | 18.4 s | 56.0 s | 201 s | 6.9 s | 136.9 s | 7699 MiB | 0 | 4.66 tok/s |
+| `--n-cpu-moe 13` | 7.2 s | 18.1 s | 55.0 s | 197 s | 6.7 s | 134.3 s | 8104 MiB | 0 | 4.89 tok/s |
+| `--n-cpu-moe 12 -ub 512` | 8.3 s | 21.7 s | 77.3 s | 245 s | 7.9 s | 158.7 s | 8097 MiB | 0 | 5.30 tok/s |
+
+Uncapped decode per request (first 3 requests; t/s):
+
+| Request | before | n 13 | n 12, ub 512 |
+|--:|--:|--:|--:|
+| 1 | 4.44 | 4.75 | 5.12 |
+| 2 | 4.66 | 4.99 | 5.36 |
+| 3 | 4.70 | 4.89 | 5.30 |
+
+- None of them spilled over the session: the fdinfo gap stayed at 0 across the whole replay.
+  GTT grew 594 MiB in all three, as explained above.
+- `--n-cpu-moe 13` (ub 2048) gave +5% decode at no TTFT cost, and looked like the winner.
+  It isn't: it spills and crashes near full context (next section).
+- `--n-cpu-moe 12 -ub 512` gives +14% decode but loses TTFT, which comes first: warm
+  median +1.0 s, total +22%, and the cold first turn 56 → 77 s. Each 2k-token chunk now takes
+  4 ubatches, and each ubatch streams the CPU experts over PCIe.
+
+### Near-full context: VRAM keeps growing with depth
+
+The session only reaches ~18k tokens, and the screen above used 16k. Because the service runs
+at 64k, `vram-fit.sh` was also run with `PROMPT_TOKENS=56000`, one cold prefill of 60 845
+tokens:
+
+| config | peak VRAM, 16k prompt | peak VRAM, 61k prompt | fdinfo gap | result |
+|---|--:|--:|--:|---|
+| f16, ub 2048, n 14 (before) | 7679 | 7766 | 0 | completes, 103.7 t/s |
+| f16, ub 2048, n 13 | 8084 | 8104 | **56** | **llama-server aborts at ~27k tokens** |
+| f16, ub 1024, n 13 | 7778 | 7956 | 0 | completes, 96.8 t/s |
+
+- Peak VRAM rises another 90–180 MiB between 16k and 61k of context. The KV cache and compute
+  buffers are allocated up front, so this is something llama.cpp allocates later.
+- n 13 at ub 2048 had ~90 MiB of headroom at 16k, but it overcommits as the context grows.
+  llama-server then aborts with `GGML_ASSERT(id >= 0 && id < n_expert) failed` in
+  `llama_context::sched_copy_experts`: the router's expert ids come back corrupt once buffers
+  spill (fdinfo gap 56 MiB at the time). The same prompt runs cleanly on n 14 and on n 13 at
+  ub 1024, so the abort is induced by the spill. It is not a bug that hits the shipped config.
+- **The shipped config (n 14, ub 2048) is safe at near-full context**: 0 fdinfo gap, and
+  peak VRAM 7766 MiB.
+- So a config has to be checked at near-full context, not just against the session.
+  `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh` is the check. 60k tokens of this text is
+  65 955 tokens, over the 64k context.
+
+### Full-session A/B, round 2: `--n-cpu-moe 13 -ub 1024`
+
+The only one-more-layer f16 config that survives 61k:
+
+| Config | TTFT median | p90 | max | total | warm median | warm total | peak VRAM | fdinfo gap | decode |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| **`--n-cpu-moe 14` (before)** | 7.5 s | **18.5 s** | **56.0 s** | **201 s** | 6.9 s | **137.2 s** | 7699 MiB | 0 | 4.57 tok/s |
+| `--n-cpu-moe 13 -ub 1024` | 7.2 s | 19.2 s | 63.0 s | 211 s | 6.7 s | 140.6 s | 7799 MiB | 0 | 4.88 tok/s |
+
+Uncapped decode per request: before 4.43 / 4.63 / 4.57, n 13 ub 1024 4.75 / 4.98 / 4.88 t/s.
+
+- +7% decode, ahead on every request, and the warm median is 0.2 s lower.
+- TTFT is worse where it adds up: session total +5% (201 → 211 s), warm total +2.5%, and the
+  cold first turn 56 → 63 s. A 2k-token chunk takes two ubatches, each paying the PCIe
+  stream of the CPU experts (cold 16k prefill 197.7 → 176.6 t/s in the screen).
+- No spill, again (fdinfo gap 0, GTT +594 MiB as in every replay).
+
+**Decision: no change. Keep `--n-cpu-moe 14`, f16 KV, `-ub 2048`.**
+- q8_0 KV would free one or two layers, but it fails the KL gate (K especially).
+- The one-more-layer config that fits at ub 2048 (n 13) spills and crashes near full context.
+- The one that fits at 64k (n 13, ub 1024) costs 5% of session TTFT for 7% of decode, and
+  TTFT comes first.
+- Measured trade-off for #16 to weigh: **`--n-cpu-moe 13 -ub 1024`: decode +7%
+  (4.57 → 4.88 tok/s), session TTFT +5% (201 → 211 s), cold turn +7 s.**
+
+`deploy/llama-server.env.example` is unchanged.

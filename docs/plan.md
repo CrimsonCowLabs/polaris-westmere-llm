@@ -133,6 +133,35 @@ Mac's own startup menu is invisible.
   - `--load-mode none` (#13) confirmed: cold load 49 s vs 56 s with mmap, warm restart
     8.5 s vs 6.6 s. It costs 6.6 GiB of pinned GTT memory, which RSS doesn't show, against
     6.7 GiB of reclaimable page cache under mmap. No pressure on 124 GiB.
+- VRAM fit (#15, `docs/bench/phase1.md`): **no change. Keep `--n-cpu-moe 14`, f16 KV, `-ub 2048`.**
+  - **No q8_0 KV**: it fails the KL gate below (mean KLD 0.034 vs f16, 4× the
+    flash-attention control; K-only 0.033, V-only 0.017).
+  - `--n-cpu-moe 13` at ub 2048 fits the session (+5% decode), but VRAM keeps growing with
+    context depth. At ~27k tokens of a 61k prompt it spills, and llama-server aborts
+    (`GGML_ASSERT(id >= 0 && id < n_expert)` in `sched_copy_experts`). n 14 runs the same
+    61k prompt cleanly (peak 7766 MiB). Check every fit at near-full context:
+    `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh`.
+  - `--n-cpu-moe 13 -ub 1024` fits at 61k, but trades **+7% decode (4.57 → 4.88 tok/s) for
+    +5% session TTFT (201 → 211 s, cold turn +7 s)**. TTFT comes first, so it's not used.
+    That trade-off is left for #16 to weigh.
+  - `--n-cpu-moe 12 -ub 512`: +14% decode, +22% session TTFT.
+  - Spill check under `--load-mode none`: the amdgpu fdinfo gap (`amd-requested-vram` >
+    `drm-memory-vram`). GTT grows ~594 MiB during every replay by request, the fitting
+    baseline included, so GTT growth only decides when fdinfo is missing.
+- KL gate for configuration changes (#15; `tools/kld_report.py`). Kernels have their own KL
+  gate. A configuration change that alters numerics (e.g. the KV-cache type) must pass this
+  one too:
+  - Run stock `llama-perplexity --kl-divergence` against f16-reference logits on the **code
+    corpus**: llama.cpp `src/*.cpp` + `src/*.h`, 8k context, 10 chunks.
+  - Pass: **mean KLD ≤ 0.01, same top p ≥ 98%, PPL(Q)/PPL(base) ≤ 1.005.**
+  - How it was set: the gate fixed before measuring was 0.005 / 97% / 1.005, after
+    llama.cpp's KLD for near-lossless weight quants. The first control, f16 KV with flash
+    attention off vs on, measured 0.0083 / 98.88% / 0.998, so it failed that gate. That is
+    a change we already ship, so the gate sat below this setup's noise floor (runs are
+    deterministic; a repeat gives KLD 0). The limits were moved to just past the control.
+    q8_0 KV fails both versions.
+  - wikitext-2 isn't the gate corpus: gpt-oss scores PPL ~1500 on it at 4k context, and
+    even the control's top-1 agreement is only 96%.
 
 **Software architecture**
 - A Rust kernel crate, written with `std::arch` SSSE3/SSE4.1 intrinsics and
