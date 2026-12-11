@@ -1,5 +1,5 @@
 """Summarize a recorded/replayed session JSONL: one row per request,
-then the first agent turn's TTFT against its own prefill time (how long it
+then the warm turns (prompt reused a cached prefix), then the first agent turn's TTFT against its own prefill time (how long it
 waited for the server, e.g. behind OpenCode's title request), then every request
 that rewrote the conversation instead of appending to it (context compaction).
 
@@ -55,6 +55,26 @@ def first_turn(records):
     return None
 
 
+def warm_turns(rows):
+    """Summary of the warm turns in rows(): requests whose prompt reused a cached
+    prefix (cache_n > 0), so TTFT is mostly the prefill of the new tokens on top.
+    TTFT stats cover the warm turns that produced a token. None if there are none.
+    """
+    warm = [r for r in rows if r["cache_n"]]
+    if not warm:
+        return None
+    ttfts = [r["ttft_s"] for r in warm if r["ttft_s"] is not None]
+    new = [r["prompt_n"] for r in warm if r["prompt_n"] is not None]
+    pps = [r["pp_tps"] for r in warm if r["pp_tps"] is not None]
+    return {
+        "requests": len(warm),
+        "ttft_median": statistics.median(ttfts) if ttfts else None,
+        "ttft_total": sum(ttfts) if ttfts else None,
+        "new_median": statistics.median(new) if new else None,
+        "pp_tps_median": statistics.median(pps) if pps else None,
+    }
+
+
 def history_rewrites(records):
     """Agent requests whose messages don't start with the previous agent
     request's messages, i.e. the client rewrote history (OpenCode's context
@@ -105,6 +125,12 @@ def main(path):
         print(f"\nrequests {len(rs)} · TTFT median {statistics.median(ttfts):.1f} s, "
               f"max {max(ttfts):.1f} s, total {sum(ttfts):.0f} s · "
               f"decode median {statistics.median(tgs):.2f} tok/s")
+    warm = warm_turns(rs)
+    if warm is not None:
+        print(f"\nwarm turns {warm['requests']}: TTFT median {fmt(warm['ttft_median'], '.1f')} s, "
+              f"total {fmt(warm['ttft_total'], '.1f')} s · "
+              f"new tokens median {fmt(warm['new_median'], '.0f')} · "
+              f"prefill median {fmt(warm['pp_tps_median'], '.1f')} t/s")
     if ft is not None:
         share = ft["wait_share"] * 100 if ft["wait_share"] is not None else None
         print(f"\nfirst turn #{ft['index']}: TTFT {fmt(ft['ttft_s'], '.1f')} s, "

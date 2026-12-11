@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from session_report import first_turn, history_rewrites, main
+from session_report import first_turn, history_rewrites, main, warm_turns
 
 
 def rec(ttft_ms, prompt_ms, tools=True):
@@ -98,6 +98,30 @@ class HistoryRewrites(unittest.TestCase):
                          [{"index": 5, "shared": 1, "previous": 4}])
 
 
+def row(ttft_s, cache_n, prompt_n, pp_tps):
+    return {"ttft_s": ttft_s, "cache_n": cache_n, "prompt_n": prompt_n, "pp_tps": pp_tps,
+            "tg_n": None, "tg_tps": None}
+
+
+class WarmTurns(unittest.TestCase):
+    # Phase 0 rows 2, 6, 8, 9 and 10: a cold prefill, then four warm turns.
+    ROWS = [row(128.6, 0, 11625, 176), row(10.0, 13725, 119, 13), row(5.9, 17530, 125, 26),
+            row(5.6, 17669, 120, 25), row(8.8, 17844, 590, 73)]
+
+    def test_turns_that_reuse_a_cached_prefix(self):
+        w = warm_turns(self.ROWS)
+        self.assertEqual((w["requests"], w["new_median"], w["pp_tps_median"]), (4, 122.5, 25.5))
+        self.assertAlmostEqual(w["ttft_median"], 7.35)
+        self.assertAlmostEqual(w["ttft_total"], 30.3)
+
+    def test_a_warm_turn_without_a_first_token_is_left_out_of_ttft(self):
+        w = warm_turns([row(None, 13633, 92, 21), row(6.0, 25055, 130, 25)])
+        self.assertEqual((w["requests"], w["ttft_median"], w["ttft_total"]), (2, 6.0, 6.0))
+
+    def test_none_without_warm_turns(self):
+        self.assertIsNone(warm_turns([row(128.6, 0, 11625, 176)]))
+
+
 class Report(unittest.TestCase):
     def report(self, records):
         with tempfile.TemporaryDirectory() as d:
@@ -122,6 +146,17 @@ class Report(unittest.TestCase):
     def test_says_when_the_session_only_appends(self):
         self.assertIn("\nhistory rewrites: none\n",
                       self.report([turn(SYS), turn(SYS, ("user", "hi"))]))
+
+    def test_summarizes_the_warm_turns(self):
+        def warm(ttft_ms, cache_n, prompt_n, pps):
+            r = rec(ttft_ms, 1000.0)
+            r["metrics"]["server_timings"].update(cache_n=cache_n, prompt_n=prompt_n,
+                                                  prompt_per_second=pps)
+            return r
+        out = self.report([warm(128623.0, 0, 11625, 176.0), warm(5900.0, 17530, 125, 26.0),
+                           warm(5600.0, 17669, 120, 25.0)])
+        self.assertIn("\nwarm turns 2: TTFT median 5.8 s, total 11.5 s · "
+                      "new tokens median 122 · prefill median 25.5 t/s\n", out)
 
     def test_no_first_turn_line_without_an_agent_turn(self):
         self.assertNotIn("first turn", self.report([TITLE]))
