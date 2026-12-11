@@ -5,6 +5,9 @@ unchanged, and appends one JSONL record per POST: the request body (for replay)
 plus client-side TTFT / decode rate and llama-server's own timings. A POST whose
 client hung up mid-response is still recorded, with what arrived before the
 hang-up and `"client_aborted": true`; the upstream request is closed then.
+Likewise a POST whose upstream dropped the connection mid-response is recorded
+with what arrived before the failure and `"upstream_failed": true`; the client's
+connection is then closed.
 
     python3 tools/recproxy.py --listen 127.0.0.1:8081 \\
         --upstream http://127.0.0.1:8080 --record sessions/run1.jsonl
@@ -76,10 +79,22 @@ def measure_stream(events, t_request):
     }
 
 
+def _cut_short(resp) -> bool:
+    """Whether an upstream body that just hit EOF ended early: a chunked body
+    without its terminating chunk, or fewer bytes than Content-Length.
+    http.client's readline returns b"" for both rather than raising. A body
+    with neither framing ends at EOF by definition."""
+    if resp.chunked:
+        return resp.chunk_left is not None  # set to None by the last chunk
+    return bool(resp.length)
+
+
 def completed(record) -> bool:
     """Whether a recorded request got its whole response: not an HTTP error
-    and not cut short by the client hanging up. Replays carry no status."""
-    return record.get("status", 200) == 200 and not record.get("client_aborted")
+    and not cut short by the client hanging up or the upstream failing.
+    Replays carry no status."""
+    return (record.get("status", 200) == 200 and not record.get("client_aborted")
+            and not record.get("upstream_failed"))
 
 
 def make_proxy(listen, upstream, record_path):
@@ -93,6 +108,8 @@ def make_proxy(listen, upstream, record_path):
         protocol_version = "HTTP/1.0"  # close after each response; no re-chunking
 
         def _forward(self, body):
+            """Relay one request. Returns (t_request, status, events, outcome);
+            outcome is None, "client_aborted" or "upstream_failed"."""
             conn = http.client.HTTPConnection(up.hostname, up.port, timeout=3600)
             headers = {k: v for k, v in self.headers.items()
                        if k.lower() not in _HOP_BY_HOP and k.lower() != "host"}
@@ -102,18 +119,24 @@ def make_proxy(listen, upstream, record_path):
             events = []
             try:
                 if not self._to_client(self._send_head, resp):
-                    return t_request, resp.status, events, True
+                    return t_request, resp.status, events, "client_aborted"
                 while True:
-                    line = resp.readline()
+                    try:
+                        line = resp.readline()
+                    except (OSError, http.client.HTTPException):
+                        line = None  # reset, broken chunk, or the 3600 s timeout
                     if not line:
+                        if line is None or _cut_short(resp):
+                            # Returning ends the client's connection too (HTTP/1.0).
+                            return t_request, resp.status, events, "upstream_failed"
                         break
                     events.append((time.monotonic(), line))
                     if not self._to_client(self._send_line, line):
                         # Stop reading upstream; closing it lets llama-server stop too.
-                        return t_request, resp.status, events, True
+                        return t_request, resp.status, events, "client_aborted"
             finally:
                 conn.close()
-            return t_request, resp.status, events, False
+            return t_request, resp.status, events, None
 
         def _to_client(self, send, arg):
             """send(arg) to the client; False if the client hung up (e.g. OpenCode
@@ -143,7 +166,7 @@ def make_proxy(listen, upstream, record_path):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             wall = time.time()
-            t_request, status, events, aborted = self._forward(body)
+            t_request, status, events, outcome = self._forward(body)
             try:
                 request = json.loads(body)
             except ValueError:
@@ -151,8 +174,8 @@ def make_proxy(listen, upstream, record_path):
             record = {"ts": wall, "path": self.path, "status": status,
                       "request": request,
                       "metrics": measure_stream(events, t_request)}
-            if aborted:  # metrics cover only what arrived before the hang-up
-                record["client_aborted"] = True
+            if outcome:  # metrics cover only what arrived before the cut-off
+                record[outcome] = True
             with lock, record_path.open("a") as f:
                 f.write(json.dumps(record) + "\n")
 
