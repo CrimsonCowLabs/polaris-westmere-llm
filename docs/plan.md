@@ -251,6 +251,15 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      Decode median (3 uncapped requests) 4.58/4.53/4.54 vs 4.40/4.54/4.53 tok/s; sampling isn't
      greedy, so reply lengths differ between runs, and per-request rates overlap (4.37–4.66 vs
      4.30–4.65), so the 4.40 is noise. The live service still runs `~/src/llama.cpp`.
+   - Kernel crate done (#26): `kernels/` (`pwl-kernels`, staticlib + rlib, no dependencies)
+     exports `pwl_vec_dot_mxfp4_q8_0`, a `ggml_vec_dot_t`, as a scalar port of the MXFP4 × Q8_0
+     vec_dot. The differential harness (`kernels/difftest/`) compiles ggml's quants sources
+     from the submodule with the stock flags. The port matches both `ggml_vec_dot_mxfp4_q8_0`
+     (x86, what the stock build dispatches) and `_generic` bit for bit: 20k random blocks
+     plus edge cases (zero/−0/subnormal/max deltas, E8M0 0–2 and 253–255, all-zero blocks,
+     ±127/−128 quants, overflow to inf). `scripts/build-kernels.sh` builds the staticlib and
+     runs the Westmere guard (`scripts/lib/westmere-scan.sh`, shared with the stock build)
+     over the crate's own objects. Commands are in the README, "Kernel crate".
    - Test and bench harness, replay tool.
    - KL gate between two builds (#28): `tools/kl_gate.py --stock DIR --candidate DIR`,
      results in `docs/bench/phase2.md`.
@@ -274,6 +283,11 @@ Source read at commit `0bc838c` (2026-12-10). Paths are under `ggml/src/`.
   - Only **q4_0** (L852) and q1_0 have SSSE3 paths.
   - q8_0, **mxfp4** (L1000), iq4_nl, all K-quants (q4_K L2167, q5_K, q6_K) and all IQ types fall
     back to **scalar C**.
+  - The MXFP4 fallback (#26) is the x86 function's own tail loop, not a call to
+    `ggml_vec_dot_mxfp4_q8_0_generic`, but without AVX it is the same code: the E8M0 scale is
+    `ggml_e8m0_to_fp32_half` (the lookup table is AVX-only), the FP16 delta is read from
+    `ggml_table_f32_f16` (no F16C), and per block `sumf += (fp16(d) * e8m0_half(e)) *
+    (float)(sumi1 + sumi2)`.
   - `quantize_row_q8_0/q8_1/q8_K` are scalar.
 - **Repack** (`ggml-cpu/repack.cpp` L4930+): every x86 path needs AVX2, so it is disabled on
   Westmere.

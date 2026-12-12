@@ -1,0 +1,5 @@
+# Workspace for the Westmere kernels. `cargo build --release` / `cargo test --release`
+# from the repo root build and test every member. See README.md, "Kernel crate".
+[workspace]
+resolver = "3"
+members = ["kernels", "kernels/difftest"]

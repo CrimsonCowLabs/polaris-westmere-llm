@@ -1,0 +1,17 @@
+[package]
+name = "pwl-difftest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Differential tests: pwl-kernels against ggml's scalar reference, bit for bit"
+publish = false
+build = "build.rs"
+
+# Test-only crate. Its build script compiles ggml's reference C from the submodule and
+# links it here, never into pwl-kernels, so libpwl_kernels.a stays free of ggml symbols.
+# No build-dependencies: build.rs calls `cc` and `ar` itself, so it controls every flag
+# (the `cc` crate would add its own and honour CFLAGS, which could break bit-identity).
+
+[dependencies]
+pwl-kernels = { path = ".." }

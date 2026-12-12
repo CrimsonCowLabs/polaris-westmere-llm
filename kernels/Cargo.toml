@@ -1,0 +1,15 @@
+[package]
+name = "pwl-kernels"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Westmere (SSE4.2/SSSE3) kernels for ggml, exported over a C ABI"
+publish = false
+
+# No dependencies, and keep it that way: this is the code that gets linked into llama.cpp.
+
+[lib]
+name = "pwl_kernels"
+# staticlib: what the llama.cpp patch set (#27) links. rlib: what the Rust tests link.
+crate-type = ["staticlib", "rlib"]

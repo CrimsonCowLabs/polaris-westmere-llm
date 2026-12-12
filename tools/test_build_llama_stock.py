@@ -37,8 +37,9 @@ class BuildLlamaStock(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
         self.repo = self.tmp / "repo"
-        (self.repo / "scripts").mkdir(parents=True)
+        (self.repo / "scripts" / "lib").mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts" / SCRIPT.name)
+        shutil.copy(SCRIPT.parent / "lib" / "westmere-scan.sh", self.repo / "scripts" / "lib")
         stubs = self.tmp / "stubs"
         stubs.mkdir()
         for name, body in STUBS.items():

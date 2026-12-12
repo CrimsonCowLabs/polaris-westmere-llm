@@ -12,6 +12,8 @@
 # build dir is named too.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=lib/westmere-scan.sh
+source "$repo/scripts/lib/westmere-scan.sh"
 if [[ $# -ge 1 ]]; then
   SRC=$1
   BUILD=${2:-$SRC/build}
@@ -32,24 +34,12 @@ cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$BUILD" -j "$(nproc)"
 
 # Guard: nothing this CPU can't execute may appear in any built binary.
-# objdump prints "addr:<TAB>mnemonic operands"; flag VEX/EVEX (v*) mnemonics,
-# BMI1/BMI2 mnemonics, and ymm/zmm operands. (andnps/pextrd are SSE and fine;
-# tzcnt is `rep bsf` and runs as BSF on pre-BMI CPUs, same result for x != 0.)
-# Allowlisted: miniaudio's FLAC decoder (ma_dr_flac__*, in libmtmd) checks CPUID
-# before using lzcnt.
-scan() {
-  objdump -d --no-show-raw-insn "$1" 2>/dev/null | awk -F'\t' '
-    /^[0-9a-f]+ </ { fn = $0 }
-    NF >= 2 && fn !~ /ma_dr_flac__/ { split($2, w, " "); m = w[1]
-      if (m ~ /^v/ || m ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt)$/ || $2 ~ /%[yz]mm/) n++ }
-    END { print n + 0 }'
-}
 fail=0 scanned=0
 for f in "$BUILD"/bin/*; do
   [[ -f "$f" && ! -L "$f" ]] || continue
   file -b "$f" | grep -q '^ELF' || continue
   scanned=$((scanned + 1))
-  n=$(scan "$f")
+  n=$(westmere_scan "$f")
   if [[ "$n" != 0 ]]; then echo "ERROR: $(basename "$f"): $n non-Westmere instructions" >&2; fail=1; fi
 done
 # A guard that scanned nothing proves nothing.
