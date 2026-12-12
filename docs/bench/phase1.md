@@ -811,6 +811,136 @@ generation lengths differ between live sessions. The replay columns are the like
   each next request has to prefill the recorded reply as new tokens (median 455 new tokens per
   warm turn vs 182 live). Compare live with live, and replay with replay.
 
+#### Checkpoint settings for turn 2 (#33)
+
+**Result: ship `--ctx-checkpoints 64`.** Request 28 resumes from a checkpoint instead of
+re-prefilling everything: 123.1 → 81.3 s, session TTFT 360 → 318 s. Compaction reuse is
+unchanged (6.5 s). No checkpoint setting gets request 28 near warm-turn speed (~5 s), so the
+template option is now #36.
+
+**Method.** `tools/config_ab.py` replayed the Phase 1 live recording (`phase1-live.jsonl`, 31
+requests) once per config on the Phase 1 service config. Two passes:
+- **Traced** (`-lv 4` added, `--journal`): six configs, read with `tools/checkpoint_log.py`
+  for the checkpoints and the host RAM they hold.
+- **Untraced** (no `-lv 4`): base, `--ctx-checkpoints 64`, and
+  `--ctx-checkpoints 64 --checkpoint-min-step 2048`. These give the TTFT used for the
+  decision.
+
+The two passes agree within 0.2 s on request 28 (123.3 vs 123.1 s for base; 81.4 vs 81.3 s for
+`ctx64`) and within 1 s on session totals, so trace logging doesn't skew the timings here. Host
+RAM is the peak count of held checkpoints × 3.002 MiB (from the `created context checkpoint
+N of M` lines, which only `-lv 4` logs). Run on 2026-12-12 at llama.cpp `0bc838c`.
+
+**Live recording** (31 requests; request 28 is the first of turn 2):
+
+| Config | req 28 TTFT | req 28 cached / re-prefilled | resumed from | session TTFT | warm-turn median | peak checkpoints held (host RAM) | peak VRAM | fdinfo gap |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| base (32, min-step 8192) | 123.1 s | 0 / 21 374 | – (full re-prefill) | 360 s | 4.5 s (29) | 32 (96 MiB) | 7697 MiB | 0 |
+| **`--ctx-checkpoints 64`** | **81.3 s** | 9 643 / 11 731 | 9644 | **318 s** | 4.9 s (30) | 44 (132 MiB) | 7697 MiB | 0 |
+| `--ctx-checkpoints 128` | 81.4 s | 9 643 / 11 731 | 9644 | 318 s | 4.9 s (30) | 44 (132 MiB) | 7697 MiB | 0 |
+| `--checkpoint-min-step 2048` | 81.4 s | 9 643 / 11 731 | 9644 | 318 s | 4.9 s (30) | 21 (63 MiB) | 7697 MiB | 0 |
+| `--checkpoint-min-step 1024` | 81.4 s | 9 643 / 11 731 | 9644 | 318 s | 4.9 s (30) | 15 (45 MiB) | 7697 MiB | 0 |
+| `--ctx-checkpoints 64 --checkpoint-min-step 2048` | 81.4 s | 9 643 / 11 731 | 9644 | 317 s | 4.9 s (30) | 21 (63 MiB) | 7697 MiB | 0 |
+
+- Rows 1, 2 and 6 give the untraced TTFT. Rows 3–5 were measured traced only. On rows 1, 2
+  and 6, the traced and untraced runs agree within 0.2 s on request 28.
+- "warm-turn median" is `session_report.py`'s `warm turns` line (requests with
+  `cache_n > 0`; the count is in brackets). It rises 4.5 → 4.9 s because request 28 now reuses
+  cache and so joins the warm set, not because any warm request got slower. Requests other
+  than 28 have the same TTFT in every config (TTFT median 5.4 s in all).
+- No config spilled: fdinfo gap 0, and GTT grew by the same 580 MiB in every run.
+
+**Why every candidate gives the same 81.4 s.** All five resume from the same checkpoint,
+9644, the one created 2048 tokens before the end of request 1's prompt. They then re-prefill
+the same 11 731 tokens. The two checkpoints closer to the divergence point (token 11 692),
+11 627 and 11 688, don't survive any of them:
+- **Thinning** keeps, behind the last min-step tokens, only the newest checkpoint of each
+  min-step span (walking back from the newest), plus the oldest checkpoint
+  (`create_checkpoint()`, `server-context.cpp`). Request 1's checkpoints 11 627 and 11 688
+  sit in the same span as 11 699–11 854, created by requests 2–4. Once the prompt grows past
+  them by more than the min-step, the newest of that span (11 854) is kept and 11 627/11 688 are
+  dropped. 11 854 is past the divergence point, so it's useless to turn 2. Both were thinned in
+  request 17 under the default min-step of 8192 (`--ctx-checkpoints 64`/`128`), in request 5 at
+  2048 and in request 4 at 1024.
+- **The cap** is what broke the base config: at 32 it evicted 9644 too, the oldest, which
+  thinning would have kept (#32). Raising the cap, or lowering the min-step so fewer
+  checkpoints are held, both keep 9644, and nothing else.
+- Resuming from 11 688 instead would still leave ~9.7k tokens to prefill, about 67 s at
+  request 28's rate (11 731 tokens in 81.4 s). No checkpoint can do better than that, because
+  everything after 11 692 is a different prompt (the template drops earlier reasoning, #23).
+
+**Compaction session (#12 behaviour).** #12's compaction session file is no longer on the
+host, and nothing recorded its path. It was rebuilt the documented way (see "The compaction
+session" above) with `tools/compact_session.py`, from the recordings that exist:
+
+```sh
+python3 tools/compact_session.py --session bench-results/sessions/phase1-live.jsonl --at 10 \
+    --continue-from bench-results/sessions/phase0-baseline.jsonl --deltas 9-20 \
+    --summary-file bench-results/sessions/compaction-issue33-summary.txt \
+    --out bench-results/sessions/compaction-issue33.jsonl
+```
+
+- Requests 1–10 are the first 10 of the Phase 1 live recording.
+- Request 11 is OpenCode's summary request for them. It has no `--reply-file` or
+  `--next-user`, because request 10 is mid-turn.
+- Request 12 is the compacted request. Its summary is what gpt-oss-20b wrote for request 11 on
+  the service, through `compact_session.summarize()`, a plain HTTP request with no OpenCode
+  involved. Two of three attempts ended in reasoning only with no summary text, so the third
+  was saved with `--summary-file`.
+- Requests 13–24 append the Phase 0 session's deltas 9–20.
+- 24 requests, no tail. `session_report.py` prints
+  `history rewrites: #12 (keeps 1 of 20 messages)`, the same shape as #12's session.
+- The file sits in the scratch clone's gitignored bench-results on the host
+  (`~/src/pwl-issue33/bench-results/sessions/compaction-issue33.jsonl`, with the summary text
+  beside it), along with the two recordings it was built from.
+
+Because its first 10 requests differ from #12's, its numbers are compared with the Phase 1
+config on the same file:
+
+| Config | req 12 TTFT | req 12 cached / new | resumed from | session TTFT | warm-turn median | peak checkpoints (RAM) | fdinfo gap |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| base (Phase 1 config) | 6.5 s | 11 626 / 349 | 11 627 (first user message) | 226 s | 6.0 s | 29 (87 MiB) | 0 |
+| **`--ctx-checkpoints 64`** | **6.5 s** | 11 626 / 349 | 11 627 | **227 s** | 6.0 s | 29 (87 MiB) | 0 |
+| `--ctx-checkpoints 64 --checkpoint-min-step 2048` | **17.6 s** | 9 643 / 2 332 | 9644 | 238 s | 5.9 s | 15 (45 MiB) | 0 |
+| #12 roll-up (`phase1`, #12's session) | 6.5 s | 11 277 / 355 | – | 220 s | 5.4 s | – | 0 |
+
+- `--ctx-checkpoints 64` keeps #12's behaviour. After compaction the server restores the
+  checkpoint at the start of the first user message (system prompt + tools) and prefills only
+  the summary turn, the same as base, at the same 6.5 s.
+- As in #12, request 11 (the summary request) invalidates the slot's checkpoints, and
+  request 12 gets request 10's state, checkpoints included, back from `--cache-ram`.
+- **A lower min-step breaks it.** At min-step 2048, the first-user-message checkpoint (11 627)
+  is thinned in request 5 (11 699–11 854 share its span). After compaction only the oldest,
+  9644, matches, so request 12 prefills 2.3k tokens instead of 349: 17.6 s, 2.7× base. That
+  rules out `--checkpoint-min-step 1024`/`2048`, alone or with a higher cap.
+- #12's 6.5 s matching base's 6.5 s here is partly coincidence. The sessions differ:
+  - this one's request 12 resumes from 11 626 tokens, #12's from 11 277;
+  - its summary is a different text (1.3k characters), which gpt-oss-20b wrote for a different
+    10-request history (the Phase 1 live task, not #12's `--since N` task);
+  - request 12's new tokens happen to be about the same (349 vs 355), so the TTFT matches.
+    The session totals and warm medians differ for the reasons above.
+
+**Why `--ctx-checkpoints 64` and not something else:**
+- It is the smallest change that keeps a checkpoint at or before turn 2's divergence point
+  while keeping #12's reuse after compaction: one flag, default thinning.
+- `128` measured the same (thinning held 44 at most here), so it buys nothing on this
+  recording.
+- The min-step candidates hold fewer checkpoints but fail the compaction check above.
+- Cost: 3.0 MiB of host RAM per checkpoint, 132 MiB at this session's peak and 192 MiB at
+  most. That's next to nothing against `--cache-ram 32768` and 124 GiB. VRAM is unchanged.
+
+**Limits.**
+- With the default min-step, every checkpoint in the last 8192 tokens is kept. A turn of
+  many short requests (two checkpoints per request) can therefore still pass 64 and evict
+  9644. This turn of 27 requests peaked at 44.
+- After a long session, the first-user-message checkpoint is thinned at any setting (it shares
+  a min-step span with the requests after it). A compaction then resumes from 9644, about 2k
+  tokens earlier, rather than from 11 627. Under the old cap of 32, a long turn could evict
+  9644 as well and leave nothing to resume from.
+- Request 28 still takes 81 s against a ~5 s warm turn. The rest is the template's
+  doing: #36 (render earlier reasoning in the pinned template) takes that on, with a quality
+  check.
+
 ### Code follow-ups (Phase 2–7)
 
 Phase 1 needed no code. The findings that will need code, and where they are linked:

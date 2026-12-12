@@ -98,7 +98,25 @@ Mac's own startup menu is invisible.
     Checkpoints also win without compaction. The trade-off: `--swa-full`'s ~1.5 GB of extra
     KV would push 4 more expert layers to the CPU (`--n-cpu-moe 18`) and cost 19–34% of
     decode, while checkpoints only depend on llama.cpp's checkpoint placement. Recheck
-    after llama.cpp upgrades, as with any upgrade. Default `--ctx-checkpoints` is enough.
+    after llama.cpp upgrades, as with any upgrade.
+  - **`--ctx-checkpoints 64`** (#33, `docs/bench/phase1.md`, "Checkpoint settings for turn 2").
+    The default cap of 32 evicted the slot's oldest checkpoint during a long turn (#32), so the
+    first request of the next user turn re-prefilled everything. With 64 it survives, and that
+    request resumes from it. On the Phase 1 live recording: request 28 goes 123.1 → 81.3 s
+    (cached 0 → 9 643 tokens), session TTFT 360 → 318 s, the other requests unchanged, no
+    spill, and at most 44 checkpoints held (132 MiB of host RAM; 192 MiB at the cap).
+    - The compaction reuse from #12 is unchanged: on a rebuilt compaction session the turn
+      after compaction still restores the first-user-message checkpoint, 6.5 s, the same as
+      the Phase 1 config on that file and as #12's roll-up.
+    - `--checkpoint-min-step` stays at the default 8192. 2048 and 1024 kept turn 2's
+      checkpoint too (same 81.4 s, fewer held), but thinned the first-user-message checkpoint
+      early. After compaction the turn then resumed from 2k tokens earlier: 17.6 s vs 6.5 s.
+    - `--ctx-checkpoints 128` measured the same as 64.
+    - It isn't enough. Every candidate resumes from the same checkpoint (9644, before turn 2's
+      divergence at 11 692), and even an exact one would leave ~9.7k tokens to prefill. 81 s
+      is far from a ~5 s warm turn, because the template drops earlier reasoning. The
+      template option is #36, and it needs a quality check.
+    - It is in `deploy/llama-server.env.example`. Putting it on the live service is #34.
   - `--cache-ram` ≈ 32 GB.
 - Small-batch prefill (#13, `docs/bench/phase1.md`):
   - **`--load-mode none`** keeps the CPU experts in a pinned `Vulkan_Host` buffer (6.2 GB)
@@ -237,7 +255,8 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      the whole prompt (124 s), because the gpt-oss template drops earlier reasoning; see #23.
      Reproduced in a replay (#32, `docs/bench/phase1.md`, "Root cause"): the prompt diverges at
      token 11 692 (the end of request 1), and the 32-checkpoint cap had evicted every checkpoint
-     at or before it by request 20 of turn 1.
+     at or before it by request 20 of turn 1. `--ctx-checkpoints 64` (#33) keeps one, which
+     brings that request to 81 s in the replay; the rest needs the template option (#36).
    - Summary posted on #2; #2 and #16 closed 2026-12-11. No step needed code. The follow-ups are linked from
      #3–#8 and #23.
 2. **Infrastructure**
