@@ -111,7 +111,7 @@ impl Mismatches {
 const FILL_KERNEL: u8 = 0xa5;
 const FILL_REFERENCE: u8 = 0x5a;
 
-fn units<X: Block, Y: Block>() -> usize {
+fn row_unit<X: Block, Y: Block>() -> usize {
     let unit = X::QK.max(Y::QK);
     assert!(unit % X::QK == 0 && unit % Y::QK == 0, "block sizes must divide each other");
     unit
@@ -159,7 +159,7 @@ fn call_vec_dot<X: Block, Y: Block>(f: VecDotFn, x: &[X], y: &[Y], n: usize, fil
 pub fn check_vec_dot<X: Block, Y: Block>(name: &str, kernel: VecDotFn, reference: VecDotFn) -> Report {
     ggml_ref::init();
     let mut rng = Rng::from_env();
-    let unit = units::<X, Y>();
+    let unit = row_unit::<X, Y>();
     let mut bad = Mismatches::new(name, rng.seed());
     let mut report = Report { rows: 0, random_blocks: 0, edge_case_rows: 0 };
 

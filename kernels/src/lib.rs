@@ -36,7 +36,8 @@ pub unsafe extern "C" fn pwl_vec_dot_mxfp4_q8_0(
     debug_assert!(nrc == 1);
     debug_assert!(n >= 0 && n as usize % QK_MXFP4 == 0);
     let _ = (bs, bx, by, nrc);
-    let nb = n as usize / QK_MXFP4;
+    // As C's `n / QK`: a non-positive n means no blocks, never a huge slice.
+    let nb = (n / QK_MXFP4 as c_int).max(0) as usize;
     // SAFETY: the caller guarantees nb blocks behind each pointer.
     let (x, y) = unsafe {
         (

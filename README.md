@@ -50,7 +50,8 @@ sources from the submodule (`ggml-cpu/quants.c`, `ggml-cpu/arch/x86/quants.c`,
 and the tests require the kernels to match those references bit for bit, on random and
 edge-case blocks.
 
-Build and test on the Mac Pro, from the repo root (init the submodule first):
+Build and test on the Mac Pro, from the repo root (init the submodule first). The tests compare
+against ggml's x86 build, so `pwl-difftest` only builds for x86_64: `cargo` fails on the MacBook.
 
 ```sh
 source ~/.cargo/env

@@ -11,8 +11,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-// A wrong signature in pwl_kernels.h is a compile error here (GCC 14+ rejects
-// incompatible pointer types).
+// A wrong signature in pwl_kernels.h is a compile error here (build.rs compiles this file
+// with -Werror=incompatible-pointer-types).
 __attribute__((unused)) static const ggml_vec_dot_t pwl_check_mxfp4_q8_0 = pwl_vec_dot_mxfp4_q8_0;
 
 // ggml-cpu.c

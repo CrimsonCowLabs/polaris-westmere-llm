@@ -55,14 +55,20 @@ fn main() {
         repo.join("kernels/include"),
     ];
 
+    let shim = manifest.join("csrc/ggml_ref_shim.c");
     let mut sources: Vec<PathBuf> = GGML_SOURCES.iter().map(|s| llama.join(s)).collect();
-    sources.push(manifest.join("csrc/ggml_ref_shim.c"));
+    sources.push(shim.clone());
 
     let mut objects = Vec::new();
     for (i, src) in sources.iter().enumerate() {
         let obj = out.join(format!("{i}-{}.o", src.file_stem().unwrap().to_str().unwrap()));
         let mut cmd = Command::new("cc");
         cmd.args(CFLAGS);
+        if *src == shim {
+            // The shim's check that pwl_kernels.h fits ggml's slots must fail the build with
+            // any GCC, not only 14+, where this is an error by default.
+            cmd.arg("-Werror=incompatible-pointer-types");
+        }
         for inc in &includes {
             cmd.arg("-I").arg(inc);
         }

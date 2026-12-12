@@ -4,7 +4,7 @@
 
 use core::ffi::{c_int, c_void};
 use pwl_difftest::{RANDOM_BLOCKS, check_quantize_row, check_vec_dot, ggml_ref};
-use pwl_kernels::ggml::{BlockMxfp4, BlockQ8_0};
+use pwl_kernels::ggml::{BlockMxfp4, BlockQ8_0, QK8_0};
 
 /// The reference, with the last bit of the result flipped.
 unsafe extern "C" fn one_ulp_off(
@@ -53,7 +53,7 @@ fn the_stock_quantize_row_q8_0_matches_ggmls_reference() {
 /// Writes one byte less than a full row.
 unsafe extern "C" fn quantize_short(x: *const f32, vy: *mut c_void, k: i64) {
     unsafe {
-        let mut row = vec![0u8; k as usize / 32 * size_of::<BlockQ8_0>()];
+        let mut row = vec![0u8; k as usize / QK8_0 * size_of::<BlockQ8_0>()];
         ggml_ref::quantize_row_q8_0_ref(x, row.as_mut_ptr().cast(), k);
         std::ptr::copy_nonoverlapping(row.as_ptr(), vy.cast::<u8>(), row.len() - 1);
     }
