@@ -211,7 +211,8 @@ Each phase is gated on benchmarks. Reorder if the data says so.
 0. **Install + baseline**
    - Ubuntu; stock llama.cpp built with Vulkan and AVX off:
      `-DGGML_VULKAN=ON -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF` **plus
-     `-DGGML_BMI2=OFF`** (it defaults ON and SIGILLs on Westmere). See `scripts/build-llama-stock.sh`.
+     `-DGGML_BMI2=OFF`** (it defaults ON and SIGILLs on Westmere). See `scripts/build-llama-stock.sh`,
+     which now builds the submodule (Phase 2, #25).
    - STREAM bandwidth per socket.
    - Record an OpenCode session; baseline TTFT and tok/s.
    - Compare with/without `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`, and `--swa-full` vs checkpoints.
@@ -232,6 +233,18 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      #3–#8 and #23.
 2. **Infrastructure**
    - Rust crate, C ABI, submodule and patch hooks.
+   - Submodule done (#25): llama.cpp is `third_party/llama.cpp`, pinned at `0bc838c`.
+     `git submodule update --init`, then `scripts/build-llama-stock.sh` builds it into
+     `build/llama-stock/` (outside the submodule, so patches for #27 can go on a clean tree and
+     their build can sit beside it). Same cmake flags as the hand-built `~/src/llama.cpp`, the
+     Westmere guard passes (122 binaries), and it now fails if it found no binaries to check.
+     It is a drop-in for the hand-built `llama-server`. Config A/B with the Phase 1 config,
+     first 10 requests of the Phase 0 session, three interleaved runs per binary (hand-built
+     vs submodule): TTFT median 9.7/9.7/9.7 vs 9.6/9.6/9.6 s, session total 123/123/122 vs
+     123/123/123 s, cold turn 56.0/56.0/55.8 vs 56.1/56.0/56.1 s, same peak VRAM (7685 MiB).
+     Decode median (3 uncapped requests) 4.58/4.53/4.54 vs 4.40/4.54/4.53 tok/s; sampling isn't
+     greedy, so reply lengths differ between runs, and per-request rates overlap (4.37–4.66 vs
+     4.30–4.65), so the 4.40 is noise. The live service still runs `~/src/llama.cpp`.
    - Test and bench harness, replay tool.
 3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path, currently scalar.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
