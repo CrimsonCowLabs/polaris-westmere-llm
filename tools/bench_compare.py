@@ -5,8 +5,9 @@
 The files come from `cargo bench -p pwl-difftest --bench kernels` (README, "Kernel
 crate"). For each (kernel, implementation, working set) it prints the old and new
 median ns per block, the speed-up (old / new, so above 1 is faster) and whether the
-two runs' interquartile ranges overlap ("within spread": no change the runs can tell
-apart). Exit 0, or 2 if a file can't be read or isn't a results file.
+two runs' ranges of per-process medians overlap ("within spread": no change the runs
+can tell apart; a run's processes differ by more than one process's IQR). Exit 0, or 2
+if a file can't be read or isn't a results file.
 """
 
 import argparse
@@ -23,18 +24,19 @@ def _key(r):
 def compare(old, new):
     """One entry per (kernel, impl, working set) in either file, old file's order first:
     old and new median ns/block, the speed-up (old / new) and whether the two runs'
-    interquartile ranges overlap. A row in one file only has None for the other side."""
-    olds = {_key(r): r["ns_per_block"] for r in old["results"]}
-    news = {_key(r): r["ns_per_block"] for r in new["results"]}
+    process-median ranges overlap. A row in one file only has None for the other side."""
+    olds = {_key(r): r for r in old["results"]}
+    news = {_key(r): r for r in new["results"]}
     keys = list(olds) + [k for k in news if k not in olds]
     out = []
     for k in keys:
         o, n = olds.get(k), news.get(k)
-        c = {"key": k, "old": o and o["median"], "new": n and n["median"],
-             "speedup": None, "within_spread": None}
+        c = {"key": k, "old": o and o["ns_per_block"]["median"],
+             "new": n and n["ns_per_block"]["median"], "speedup": None, "within_spread": None}
         if o and n:
-            c["speedup"] = o["median"] / n["median"]
-            c["within_spread"] = o["q1"] <= n["q3"] and n["q1"] <= o["q3"]
+            c["speedup"] = c["old"] / c["new"]
+            op, np_ = o["process_medians"], n["process_medians"]
+            c["within_spread"] = op["min"] <= np_["max"] and np_["min"] <= op["max"]
         out.append(c)
     return out
 
@@ -48,12 +50,13 @@ def load(path):
     for i, r in enumerate(doc.get("results", ())):
         try:
             _key(r)
-            ns = r["ns_per_block"]
-            if not all(isinstance(ns[q], (int, float)) for q in ("median", "q1", "q3")):
+            stats = [r["ns_per_block"]["median"], r["process_medians"]["min"],
+                     r["process_medians"]["max"]]
+            if not all(isinstance(x, (int, float)) for x in stats):
                 raise TypeError("a non-numeric statistic")
         except (KeyError, TypeError) as e:
-            raise ValueError(f"result {i}: missing or bad {e} (needs kernel, impl, "
-                             f"working_set and ns_per_block median/q1/q3)") from None
+            raise ValueError(f"result {i}: missing or bad {e} (needs kernel, impl, working_set, "
+                             f"ns_per_block median and process_medians min/max)") from None
     return doc
 
 

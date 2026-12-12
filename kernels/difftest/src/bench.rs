@@ -11,8 +11,10 @@
 //! For each kernel it times both implementations single-threaded, pinned to one CPU, on two
 //! working sets ([`WorkingSet`]) of gpt-oss-20b rows ([`ROW_BLOCKS`] blocks): warm-up first,
 //! then many samples taken alternately (kernel, reference, reference, kernel, ...) so drift
-//! hits both equally. It reports ns per weight block and GB/s, the weight and activation bytes
-//! the kernel reads per second ([`bytes_per_block`]), as median and quartiles.
+//! hits both equally. It does that in [`PROCESSES`] child processes, one after another, and
+//! pools their samples. It reports ns per weight block and GB/s, the weight and activation
+//! bytes the kernel reads per second ([`bytes_per_block`]): the median, the range of the
+//! processes' medians (the spread two runs are compared by), and quartiles and min-max.
 
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
@@ -85,6 +87,8 @@ pub struct Meta {
     /// The logical CPU the benchmark was pinned to.
     pub cpu: usize,
     pub governor: String,
+    /// Processes the samples were pooled from (see [`run`]).
+    pub processes: usize,
     /// The kernels' version.
     pub git_sha: String,
     /// UTC, ISO 8601.
@@ -96,7 +100,7 @@ pub struct Meta {
 pub struct Measurement {
     pub kernel: String,
     /// "rust" (the pwl-kernels export) or "ggml" (its reference).
-    pub imp: &'static str,
+    pub imp: String,
     pub working_set: WorkingSet,
     /// Weights and activations, in bytes.
     pub working_set_bytes: usize,
@@ -105,9 +109,13 @@ pub struct Measurement {
     pub bytes_per_block: usize,
     /// The weight bytes alone: in the streamed set the only bytes that come from RAM.
     pub weight_bytes_per_block: usize,
-    /// Timed samples per implementation.
+    /// Timed samples per implementation, from all processes.
     pub samples: usize,
+    /// Over all processes' samples.
     pub ns_per_block: Summary,
+    /// The lowest and highest of the processes' own medians: how far the median moves from
+    /// one process to the next, the spread a later run's median should fall in.
+    pub process_medians: (f64, f64),
 }
 
 impl Measurement {
@@ -136,9 +144,9 @@ pub fn results_json(meta: &Meta, results: &[Measurement]) -> String {
                 "    {{\"kernel\": {}, \"impl\": {}, \"working_set\": {}, \"working_set_bytes\": {}, \
                  \"row_blocks\": {}, \"bytes_per_block\": {}, \"weight_bytes_per_block\": {}, \"samples\": {}, \
                  \"ns_per_block\": {{\"median\": {}, \"q1\": {}, \"q3\": {}, \"min\": {}, \"max\": {}}}, \
-                 \"gb_per_s\": {{\"median\": {}, \"q1\": {}, \"q3\": {}}}, \"weight_gb_per_s\": {}}}",
+                 \"process_medians\": {{\"min\": {}, \"max\": {}}}, \"gb_per_s\": {{\"median\": {}, \"q1\": {}, \"q3\": {}}}, \"weight_gb_per_s\": {}}}",
                 json_str(&m.kernel),
-                json_str(m.imp),
+                json_str(&m.imp),
                 json_str(m.working_set.name()),
                 m.working_set_bytes,
                 m.row_blocks,
@@ -150,6 +158,8 @@ pub fn results_json(meta: &Meta, results: &[Measurement]) -> String {
                 json_num(ns.q3),
                 json_num(ns.min),
                 json_num(ns.max),
+                json_num(m.process_medians.0),
+                json_num(m.process_medians.1),
                 json_num(g_median),
                 json_num(g_q1),
                 json_num(g_q3),
@@ -159,11 +169,12 @@ pub fn results_json(meta: &Meta, results: &[Measurement]) -> String {
         .collect();
     format!(
         "{{\n  \"schema\": \"pwl-kernel-bench/1\",\n  \"host\": {},\n  \"cpu_model\": {},\n  \"cpu\": {},\n  \
-         \"governor\": {},\n  \"git_sha\": {},\n  \"date\": {},\n  \"results\": [\n{}\n  ]\n}}\n",
+         \"governor\": {},\n  \"processes\": {},\n  \"git_sha\": {},\n  \"date\": {},\n  \"results\": [\n{}\n  ]\n}}\n",
         json_str(&meta.host),
         json_str(&meta.cpu_model),
         meta.cpu,
         json_str(&meta.governor),
+        meta.processes,
         json_str(&meta.git_sha),
         json_str(&meta.date),
         rows.join(",\n")
@@ -212,7 +223,78 @@ pub const ROW_BLOCKS: usize = 90;
 /// this is the sibling of the last one, CPU 11, on the second socket.
 pub const DEFAULT_CPU: usize = 23;
 
-/// How much to time. [`Config::default`] is what the recorded runs use.
+/// Marks a child process's sample line, so the parent can tell it from anything else printed.
+const SAMPLE_TAG: &str = "pwl-samples";
+
+/// One measurement's raw ns/block samples as a child process reports them: tab-separated
+/// metadata, then the samples. Rust's `{}` round-trips every f64.
+fn sample_line(m: &Measurement, ns: &[f64]) -> String {
+    let ns: Vec<String> = ns.iter().map(|x| format!("{x}")).collect();
+    format!(
+        "{SAMPLE_TAG}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        m.kernel,
+        m.imp,
+        m.working_set.name(),
+        m.working_set_bytes,
+        m.row_blocks,
+        m.bytes_per_block,
+        m.weight_bytes_per_block,
+        ns.join(" ")
+    )
+}
+
+/// The inverse of [`sample_line`]: the measurement (summarizing these samples alone) and the
+/// samples. None for any other line.
+fn parse_sample_line(line: &str) -> Option<(Measurement, Vec<f64>)> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let [tag, kernel, imp, ws, ws_bytes, row_blocks, bpb, wbpb, ns] = f[..] else { return None };
+    if tag != SAMPLE_TAG {
+        return None;
+    }
+    let working_set = [WorkingSet::InCache, WorkingSet::Streamed].into_iter().find(|w| w.name() == ws)?;
+    let ns: Vec<f64> = ns.split(' ').map(str::parse).collect::<Result<_, _>>().ok()?;
+    if ns.is_empty() {
+        return None;
+    }
+    let m = Measurement {
+        kernel: kernel.into(),
+        imp: imp.into(),
+        working_set,
+        working_set_bytes: ws_bytes.parse().ok()?,
+        row_blocks: row_blocks.parse().ok()?,
+        bytes_per_block: bpb.parse().ok()?,
+        weight_bytes_per_block: wbpb.parse().ok()?,
+        samples: ns.len(),
+        ns_per_block: Summary::of(&ns),
+        process_medians: (Summary::of(&ns).median, Summary::of(&ns).median),
+    };
+    Some((m, ns))
+}
+
+/// Pool the sample lines of several processes' outputs: one measurement per (kernel, impl,
+/// working set), in first-seen order, summarizing every process's samples together.
+fn pool<'a>(outputs: impl IntoIterator<Item = &'a str>) -> Vec<Measurement> {
+    let mut pooled: Vec<(Measurement, Vec<f64>)> = Vec::new();
+    for (m, ns) in outputs.into_iter().flat_map(str::lines).filter_map(parse_sample_line) {
+        let same = |p: &&mut (Measurement, Vec<f64>)| {
+            p.0.kernel == m.kernel && p.0.imp == m.imp && p.0.working_set == m.working_set
+        };
+        match pooled.iter_mut().find(same) {
+            Some((p, all)) => {
+                let (lo, hi) = p.process_medians;
+                p.process_medians = (lo.min(m.process_medians.0), hi.max(m.process_medians.1));
+                all.extend(ns);
+            }
+            None => pooled.push((m, ns)),
+        }
+    }
+    pooled
+        .into_iter()
+        .map(|(m, ns)| Measurement { samples: ns.len(), ns_per_block: Summary::of(&ns), ..m })
+        .collect()
+}
+
+/// How much to time per process. [`Config::default`] is what the recorded runs use.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// Weight bytes in the in-cache working set (whole rows, at least one). 12 KiB is 8
@@ -231,17 +313,22 @@ impl Default for Config {
         Config {
             in_cache_bytes: 12 << 10,
             streamed_bytes: 64 << 20,
-            in_cache_samples: 201,
-            streamed_samples: 31,
+            in_cache_samples: 101,
+            streamed_samples: 15,
             in_cache_sample_time: Duration::from_millis(2),
         }
     }
 }
 
-/// Collects measurements; `benches/kernels.rs` registers each kernel on it.
+/// Processes a run pools its samples from. Each gets its own address-space layout, which
+/// moves a kernel's median by more than one process's spread (0.1-0.5% on the Mac Pro, where
+/// a single process's IQR is about 0.05%), so the spread a run reports has to include it.
+pub const PROCESSES: usize = 5;
+
+/// Collects one process's samples; `benches/kernels.rs` registers each kernel on it.
 pub struct Bench {
     cfg: Config,
-    results: Vec<Measurement>,
+    sampled: Vec<(Measurement, Vec<f64>)>,
 }
 
 /// Weight rows plus the activation row they are all multiplied with: in decode one activation
@@ -288,11 +375,12 @@ impl<X: Block, Y: Block> VecDotData<X, Y> {
 
 impl Bench {
     pub fn new(cfg: Config) -> Self {
-        Bench { cfg, results: Vec::new() }
+        Bench { cfg, sampled: Vec::new() }
     }
 
-    pub fn results(&self) -> &[Measurement] {
-        &self.results
+    /// Every measurement's samples, one [`sample_line`] each.
+    fn sample_lines(&self) -> String {
+        self.sampled.iter().map(|(m, ns)| sample_line(m, ns) + "\n").collect()
     }
 
     /// Time a `ggml_vec_dot_t` over X × Y blocks (the kernel) against its ggml reference.
@@ -344,38 +432,48 @@ impl Bench {
                     rust_ns.push(data.time(rust, reps));
                 }
             }
-            let mut medians = [0f64; 2];
-            for (i, (imp, ns)) in [("rust", &rust_ns), ("ggml", &ggml_ns)].into_iter().enumerate() {
+            for (imp, ns) in [("rust", rust_ns), ("ggml", ggml_ns)] {
                 let m = Measurement {
                     kernel: kernel.into(),
-                    imp,
+                    imp: imp.into(),
                     working_set: ws,
                     working_set_bytes: data.bytes(),
                     row_blocks: ROW_BLOCKS,
                     bytes_per_block: bytes_per_block::<X, Y>(),
                     weight_bytes_per_block: size_of::<X>(),
                     samples,
-                    ns_per_block: Summary::of(ns),
+                    ns_per_block: Summary::of(&ns),
+                    process_medians: (Summary::of(&ns).median, Summary::of(&ns).median),
                 };
-                print_measurement(&m);
-                medians[i] = m.ns_per_block.median;
-                self.results.push(m);
+                self.sampled.push((m, ns));
             }
-            println!("{:<23} rust/ggml time {:.3}\n", "", medians[0] / medians[1]);
         }
     }
+}
+
+/// The rust/ggml ratio of median times for `m`'s kernel and working set, if both are in.
+fn rust_over_ggml(results: &[Measurement], m: &Measurement) -> Option<f64> {
+    let median = |imp: &str| {
+        results
+            .iter()
+            .find(|r| r.kernel == m.kernel && r.working_set == m.working_set && r.imp == imp)
+            .map(|r| r.ns_per_block.median)
+    };
+    Some(median("rust")? / median("ggml")?)
 }
 
 fn print_measurement(m: &Measurement) {
     let ns = &m.ns_per_block;
     let (g_median, g_q1, g_q3) = m.gb_per_s();
     println!(
-        "{:<12} {:<9} {:<4}  ns/block {:7.2} [IQR {:.2}-{:.2}, min-max {:.2}-{:.2}]  \
-         GB/s {:6.3} [IQR {:.3}-{:.3}], weights only {:.3}",
+        "{:<12} {:<9} {:<4}  ns/block {:6.2} [process medians {:.2}-{:.2}; IQR {:.2}-{:.2}, \
+         min-max {:.2}-{:.2}]  GB/s {:.3} [IQR {:.3}-{:.3}], weights only {:.3}",
         m.kernel,
         m.working_set.name(),
         m.imp,
         ns.median,
+        m.process_medians.0,
+        m.process_medians.1,
         ns.q1,
         ns.q3,
         ns.min,
@@ -464,10 +562,11 @@ Compare two results files: python3 tools/bench_compare.py OLD.json NEW.json";
 pub fn run(register: impl FnOnce(&mut Bench)) {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let repo = repo.canonicalize().unwrap_or(repo);
-    let (mut cpu, mut out) = (DEFAULT_CPU, None);
+    let (mut cpu, mut out, mut child) = (DEFAULT_CPU, None, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--child" => child = true, // internal: one process's samples, to stdout
             "--cpu" => cpu = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage_exit()),
             "--out" => out = Some(PathBuf::from(args.next().unwrap_or_else(|| usage_exit()))),
             "--bench" => {} // cargo bench passes it
@@ -489,6 +588,12 @@ pub fn run(register: impl FnOnce(&mut Bench)) {
         eprintln!("ERROR: pinning to a CPU is implemented for Linux only; results would be unpinned");
         std::process::exit(2);
     }
+    if child {
+        let mut bench = Bench::new(Config::default());
+        register(&mut bench);
+        print!("{}", bench.sample_lines());
+        return;
+    }
     if cpu < 12 {
         eprintln!("WARNING: CPU {cpu} is one the live llama-server decodes on (0-11); use 12-23");
     }
@@ -500,24 +605,56 @@ pub fn run(register: impl FnOnce(&mut Bench)) {
         cpu,
         governor: read_trimmed(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_governor"))
             .unwrap_or_else(|| "unknown".into()),
+        processes: PROCESSES,
         git_sha: git_sha(&repo),
         date: utc_iso8601(secs),
     };
     println!(
-        "{} on {} ({}), CPU {} ({} governor), kernels {}\n",
-        meta.date, meta.host, meta.cpu_model, meta.cpu, meta.governor, meta.git_sha
+        "{} on {} ({}), CPU {} ({} governor), kernels {}, {} processes\n",
+        meta.date, meta.host, meta.cpu_model, meta.cpu, meta.governor, meta.git_sha, meta.processes
     );
 
-    let mut bench = Bench::new(Config::default());
-    register(&mut bench);
+    // Each child inherits the pinning, times every kernel on the same data and prints its
+    // samples; they run one after another, never two at once.
+    let exe = std::env::current_exe().expect("the benchmark's own path");
+    let mut outputs = Vec::new();
+    for p in 1..=PROCESSES {
+        let child = std::process::Command::new(&exe)
+            .args(["--child", "--cpu", &cpu.to_string()])
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
+        if !child.status.success() {
+            eprintln!("ERROR: benchmark process {p} failed: {}", child.status);
+            std::process::exit(1);
+        }
+        let output = String::from_utf8_lossy(&child.stdout).into_owned();
+        let medians: Vec<String> = pool([output.as_str()])
+            .iter()
+            .map(|m| format!("{} {} {:.2}", m.working_set.name(), m.imp, m.ns_per_block.median))
+            .collect();
+        println!("process {p}/{PROCESSES}: {}", medians.join(", "));
+        outputs.push(output);
+    }
+    let results = pool(outputs.iter().map(String::as_str));
+    println!();
+    for m in &results {
+        print_measurement(m);
+        if m.imp == "ggml" {
+            if let Some(r) = rust_over_ggml(&results, m) {
+                println!("{:<23} rust/ggml time {r:.3}\n", "");
+            }
+        }
+    }
 
     let out = out.unwrap_or_else(|| PathBuf::from(format!("bench-results/kernels/{}.json", meta.date.replace(':', ""))));
     let out = repo.join(out); // an absolute `out` replaces repo
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     }
-    std::fs::write(&out, results_json(&meta, bench.results())).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    println!("GB/s = (weight + activation bytes read) / time; streamed is the decode-like number.");
+    std::fs::write(&out, results_json(&meta, &results)).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    println!("GB/s counts weight + activation bytes read; \"weights only\" the weight bytes, which in");
+    println!("the streamed set are all that come from RAM. Spreads are over all {PROCESSES} processes.");
     println!("results: {}", out.display());
 }
 
@@ -556,10 +693,10 @@ mod tests {
         assert_eq!(gb_per_s(51, 51.0), 1.0);
     }
 
-    fn sample_measurement(imp: &'static str) -> Measurement {
+    fn sample_measurement(imp: &str) -> Measurement {
         Measurement {
             kernel: "mxfp4_q8_0".into(),
-            imp,
+            imp: imp.into(),
             working_set: WorkingSet::Streamed,
             working_set_bytes: 1 << 26,
             row_blocks: 90,
@@ -567,6 +704,7 @@ mod tests {
             weight_bytes_per_block: 17,
             samples: 3,
             ns_per_block: Summary { min: 10.2, q1: 17.0, median: 34.0, q3: 51.0, max: 102.0 },
+            process_medians: (30.0, 40.5),
         }
     }
 
@@ -577,6 +715,7 @@ mod tests {
             cpu_model: "Intel(R) Xeon(R) CPU E5645 @ 2.40GHz".into(),
             cpu: 23,
             governor: "schedutil".into(),
+            processes: 5,
             git_sha: "0e865f3".into(),
             date: "2026-12-11T21:30:00Z".into(),
         };
@@ -585,7 +724,7 @@ mod tests {
         // Weight GB/s counts the 17 weight bytes only: 17 / 34 = 0.5.
         let row = |imp| {
             format!(
-                r#"    {{"kernel": "mxfp4_q8_0", "impl": "{imp}", "working_set": "streamed", "working_set_bytes": 67108864, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 3, "ns_per_block": {{"median": 34, "q1": 17, "q3": 51, "min": 10.2, "max": 102}}, "gb_per_s": {{"median": 1.5, "q1": 1, "q3": 3}}, "weight_gb_per_s": 0.5}}"#
+                r#"    {{"kernel": "mxfp4_q8_0", "impl": "{imp}", "working_set": "streamed", "working_set_bytes": 67108864, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 3, "ns_per_block": {{"median": 34, "q1": 17, "q3": 51, "min": 10.2, "max": 102}}, "process_medians": {{"min": 30, "max": 40.5}}, "gb_per_s": {{"median": 1.5, "q1": 1, "q3": 3}}, "weight_gb_per_s": 0.5}}"#
             )
         };
         let expected = format!(
@@ -595,6 +734,7 @@ mod tests {
   "cpu_model": "Intel(R) Xeon(R) CPU E5645 @ 2.40GHz",
   "cpu": 23,
   "governor": "schedutil",
+  "processes": 5,
   "git_sha": "0e865f3",
   "date": "2026-12-11T21:30:00Z",
   "results": [
@@ -607,6 +747,34 @@ mod tests {
             row("ggml")
         );
         assert_eq!(json, expected);
+    }
+
+    #[test]
+    fn samples_survive_the_trip_from_a_child_process() {
+        let line = sample_line(&sample_measurement("ggml"), &[40.5, 41.25, 39.0]);
+        let (m, ns) = parse_sample_line(&line).expect("a sample line");
+        assert_eq!(
+            (m.kernel.as_str(), m.imp.as_str(), m.working_set, m.working_set_bytes),
+            ("mxfp4_q8_0", "ggml", WorkingSet::Streamed, 1 << 26)
+        );
+        assert_eq!((m.bytes_per_block, m.weight_bytes_per_block), (51, 17));
+        assert_eq!(ns, [40.5, 41.25, 39.0]);
+        assert!(parse_sample_line("mxfp4_q8_0   in-cache  rust  ns/block 40.1").is_none());
+    }
+
+    #[test]
+    fn pooling_summarizes_all_processes_samples_per_measurement() {
+        let (rust, ggml) = (sample_measurement("rust"), sample_measurement("ggml"));
+        let first = [sample_line(&rust, &[1.0, 2.0]), sample_line(&ggml, &[10.0])];
+        let second = [sample_line(&rust, &[3.0, 4.0]), sample_line(&ggml, &[20.0])];
+        let pooled = pool([first.join("\n"), second.join("\n")].iter().map(String::as_str));
+        assert_eq!(pooled.len(), 2);
+        assert_eq!((pooled[0].imp.as_str(), pooled[0].samples, pooled[0].ns_per_block.median), ("rust", 4, 2.5));
+        assert_eq!((pooled[1].imp.as_str(), pooled[1].samples, pooled[1].ns_per_block.median), ("ggml", 2, 15.0));
+        assert_eq!((pooled[0].ns_per_block.min, pooled[0].ns_per_block.max), (1.0, 4.0));
+        // Each process's own median, lowest and highest: rust's were 1.5 and 3.5.
+        assert_eq!(pooled[0].process_medians, (1.5, 3.5));
+        assert_eq!(pooled[1].process_medians, (10.0, 20.0));
     }
 
     #[test]

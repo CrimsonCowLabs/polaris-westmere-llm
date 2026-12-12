@@ -152,9 +152,12 @@ python3 tools/bench_compare.py bench-results/kernels/run1.json bench-results/ker
   which gives the compute ceiling. **streamed** is 64 MiB of weight rows, several times the
   L3, read once per pass, as in decode. Both sets multiply a single activation row, as decode
   does, so the activations stay in cache. The harness checks that kernel and reference agree
-  bit for bit on the data, warms up, then takes 201 in-cache and 31 streamed samples per
-  implementation, interleaved (kernel, reference, reference, kernel, ...). It prints the
-  median ns per weight block with the IQR and min–max, and GB/s. **GB/s** counts the weight
+  bit for bit on the data, warms up, then takes 101 in-cache and 15 streamed samples per
+  implementation, interleaved (kernel, reference, reference, kernel, ...). It does all of that
+  in 5 child processes in turn and pools the samples (about 35 s in all). A process's
+  address-space layout moves a median by more than one process's IQR, so the **spread** to
+  compare runs by is the range of the 5 process medians. It prints the median ns per weight
+  block with that range, the IQR and min–max, and GB/s. **GB/s** counts the weight
   plus activation bytes the kernel reads per block (51 for MXFP4 × Q8_0). **weights only**
   counts the weight bytes (17), which in the streamed set are the only bytes that come from
   RAM. Compare that number with the memory system: decode on this host is memory-bound at
@@ -163,8 +166,8 @@ python3 tools/bench_compare.py bench-results/kernels/run1.json bench-results/ker
   × working set, and records the host, CPU, governor, git sha and date. `--out` paths are
   relative to the repo root, and the default is `bench-results/kernels/<UTC date>.json`. Set
   `PWL_BENCH_GIT_SHA` when running from a copy without `.git`. `tools/bench_compare.py OLD NEW`
-  prints the speed-up per row (old / new median) and whether the two runs' IQRs overlap. The
-  Phase 2 scalar baseline is `docs/bench/phase2-kernels.json`.
+  prints the speed-up per row (old / new median) and whether the two runs' process-median
+  ranges overlap. The Phase 2 scalar baseline is `docs/bench/phase2-kernels.json`.
 
 Adding a kernel needs no harness change: export it from `kernels/src/lib.rs` (plus its line in
 `pwl_kernels.h`), declare its ggml reference in `kernels/difftest/src/ggml_ref.rs`, add a test

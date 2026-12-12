@@ -8,10 +8,12 @@ from pathlib import Path
 from bench_compare import compare, main
 
 
-def row(impl="rust", ws="streamed", median=40.0, q1=39.0, q3=41.0, kernel="mxfp4_q8_0"):
+def row(impl="rust", ws="streamed", median=40.0, q1=39.9, q3=40.1, kernel="mxfp4_q8_0",
+        processes=(39.0, 41.0)):
     return {"kernel": kernel, "impl": impl, "working_set": ws,
             "ns_per_block": {"median": median, "q1": q1, "q3": q3,
-                             "min": q1 - 1, "max": q3 + 1}}
+                             "min": q1 - 1, "max": q3 + 1},
+            "process_medians": {"min": processes[0], "max": processes[1]}}
 
 
 def results(*rows, sha="abc"):
@@ -24,16 +26,19 @@ class Compare(unittest.TestCase):
         self.assertEqual(c["key"], ("mxfp4_q8_0", "rust", "streamed"))
         self.assertEqual((c["old"], c["new"], c["speedup"]), (40.0, 20.0, 2.0))
 
-    def test_overlapping_interquartile_ranges_are_within_spread(self):
-        old = results(row(median=40.0, q1=39.0, q3=41.0))
-        [c] = compare(old, results(row(median=41.5, q1=41.0, q3=42.0)))
+    def test_overlapping_process_median_ranges_are_within_spread(self):
+        # The IQRs (one process's noise) are disjoint; what decides is how far the
+        # median moves between processes.
+        old = results(row(median=40.0, q1=39.9, q3=40.1, processes=(39.0, 41.0)))
+        new = results(row(median=40.8, q1=40.7, q3=40.9, processes=(40.5, 42.0)))
+        [c] = compare(old, new)
         self.assertTrue(c["within_spread"])
 
-    def test_disjoint_interquartile_ranges_are_a_real_change(self):
-        old = results(row(median=40.0, q1=39.0, q3=41.0))
-        [c] = compare(old, results(row(median=42.0, q1=41.5, q3=43.0)))
+    def test_disjoint_process_median_ranges_are_a_real_change(self):
+        old = results(row(median=40.0, processes=(39.0, 41.0)))
+        [c] = compare(old, results(row(median=42.0, processes=(41.5, 43.0))))
         self.assertFalse(c["within_spread"])
-        [c] = compare(old, results(row(median=37.0, q1=36.0, q3=38.5)))
+        [c] = compare(old, results(row(median=37.0, processes=(36.0, 38.5))))
         self.assertFalse(c["within_spread"])
 
     def test_a_row_in_one_file_only_is_listed_without_a_ratio(self):
@@ -79,6 +84,11 @@ class Main(unittest.TestCase):
         code, _, err = self.run_main(broken, results(row()))
         self.assertEqual(code, 2)
         self.assertIn("ns_per_block", err)
+        no_spread = row()
+        del no_spread["process_medians"]
+        code, _, err = self.run_main(results(no_spread), results(row()))
+        self.assertEqual(code, 2)
+        self.assertIn("process_medians", err)
 
     def test_needs_exactly_two_files(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
