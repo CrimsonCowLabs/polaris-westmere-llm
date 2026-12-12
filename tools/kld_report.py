@@ -59,6 +59,11 @@ def gate_failures(r, gate=GATE):
     return out
 
 
+def render_header(label="KV vs f16"):
+    return (f"| {label} | mean KLD | 99% KLD | max KLD | same top p | PPL(Q)/PPL(base) | gate |\n"
+            "|---|--:|--:|--:|--:|--:|---|")
+
+
 def render_row(name, r):
     fails = gate_failures(r)
     verdict = "pass" if not fails else "**FAIL**: " + "; ".join(fails)
@@ -72,8 +77,7 @@ def main(argv=None):
     if not specs:
         print(__doc__, file=sys.stderr)
         return 2
-    print("| KV vs f16 | mean KLD | 99% KLD | max KLD | same top p | PPL(Q)/PPL(base) | gate |")
-    print("|---|--:|--:|--:|--:|--:|---|")
+    print(render_header())
     failed = False
     for spec in specs:
         name, sep, path = spec.partition("=")
