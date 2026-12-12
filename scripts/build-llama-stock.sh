@@ -4,9 +4,26 @@
 # ggml turns GGML_BMI2 on by default, which SIGILLs in ggml_cpu_init (shlx).
 #
 #   scripts/build-llama-stock.sh [llama.cpp dir] [build dir]
+#
+# By default it builds the pinned submodule, third_party/llama.cpp, into
+# build/llama-stock at the repo root (outside the submodule, so the submodule
+# stays clean). Init the submodule first: git submodule update --init
+# A llama.cpp dir named on the command line builds into <dir>/build unless a
+# build dir is named too.
 set -euo pipefail
-SRC=${1:-$HOME/src/llama.cpp}
-BUILD=${2:-$SRC/build}
+repo=$(cd "$(dirname "$0")/.." && pwd)
+if [[ $# -ge 1 ]]; then
+  SRC=$1
+  BUILD=${2:-$SRC/build}
+else
+  SRC=$repo/third_party/llama.cpp
+  BUILD=$repo/build/llama-stock
+fi
+if [[ ! -f $SRC/CMakeLists.txt ]]; then
+  echo "ERROR: no llama.cpp source in $SRC" >&2
+  [[ $# -ge 1 ]] || echo "  the submodule isn't initialised: run 'git submodule update --init' in $repo" >&2
+  exit 1
+fi
 
 cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_VULKAN=ON -DGGML_NATIVE=OFF -DGGML_SSE42=ON \
