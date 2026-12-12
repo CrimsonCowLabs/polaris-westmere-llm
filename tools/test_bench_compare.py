@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bench_compare import compare, main
+from bench_compare import compare, load, main
 
 
 def row(impl="rust", ws="streamed", median=40.0, q1=39.9, q3=40.1, kernel="mxfp4_q8_0",
@@ -48,6 +48,20 @@ class Compare(unittest.TestCase):
         self.assertEqual(set(by_kernel), {"gone", "mxfp4_q8_0", "added"})
         self.assertEqual((by_kernel["gone"]["new"], by_kernel["gone"]["speedup"]), (None, None))
         self.assertEqual((by_kernel["added"]["old"], by_kernel["added"]["speedup"]), (None, None))
+
+
+class Baseline(unittest.TestCase):
+    """The committed Phase 2 baseline, written by the Rust harness, reads back here."""
+
+    PATH = Path(__file__).resolve().parent.parent / "docs" / "bench" / "phase2-kernels.json"
+
+    def test_the_baseline_compares_with_itself(self):
+        doc = load(self.PATH)
+        rows = compare(doc, doc)
+        self.assertEqual({c["key"] for c in rows},
+                         {("mxfp4_q8_0", i, w) for i in ("rust", "ggml")
+                          for w in ("in-cache", "streamed")})
+        self.assertTrue(all(c["speedup"] == 1.0 and c["within_spread"] for c in rows))
 
 
 class Main(unittest.TestCase):

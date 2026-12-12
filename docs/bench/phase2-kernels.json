@@ -1,0 +1,16 @@
+{
+  "schema": "pwl-kernel-bench/1",
+  "host": "ubuntu-macpro",
+  "cpu_model": "Intel(R) Xeon(R) CPU E5645 @ 2.40GHz",
+  "cpu": 23,
+  "governor": "schedutil",
+  "processes": 5,
+  "git_sha": "61cc704",
+  "date": "2026-12-12T05:33:41Z",
+  "results": [
+    {"kernel": "mxfp4_q8_0", "impl": "rust", "working_set": "in-cache", "working_set_bytes": 15300, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 505, "ns_per_block": {"median": 40.15831349206349, "q1": 40.14111111111111, "q3": 40.175694444444446, "min": 40.09501984126984, "max": 41.752896825396824}, "process_medians": {"min": 40.126309523809525, "max": 40.175853174603176}, "gb_per_s": {"median": 1.269973650912386, "q1": 1.2694242303769898, "q3": 1.2705178952030338}, "weight_gb_per_s": 0.42332455030412863},
+    {"kernel": "mxfp4_q8_0", "impl": "ggml", "working_set": "in-cache", "working_set_bytes": 15300, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 505, "ns_per_block": {"median": 39.803511904761905, "q1": 39.79142857142857, "q3": 39.815, "min": 39.665595238095236, "max": 58.616031746031744}, "process_medians": {"min": 39.80123015873016, "max": 39.8055753968254}, "gb_per_s": {"median": 1.2812939753162484, "q1": 1.2809242747708152, "q3": 1.2816830616787536}, "weight_gb_per_s": 0.4270979917720828},
+    {"kernel": "mxfp4_q8_0", "impl": "rust", "working_set": "streamed", "working_set_bytes": 67113450, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 75, "ns_per_block": {"median": 41.054619053770956, "q1": 41.03999384447029, "q3": 41.06955393941236, "min": 41.025215126897635, "max": 41.30323253970063}, "process_medians": {"min": 41.04006971200734, "max": 41.060018947885716}, "gb_per_s": {"median": 1.2422475515654685, "q1": 1.2417958099870643, "q3": 1.2426902448688286}, "weight_gb_per_s": 0.4140825171884895},
+    {"kernel": "mxfp4_q8_0", "impl": "ggml", "working_set": "streamed", "working_set_bytes": 67113450, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 75, "ns_per_block": {"median": 40.5243505662834, "q1": 40.51547305119222, "q3": 40.544333746235125, "min": 40.50420273224459, "max": 41.08240379768319}, "process_medians": {"min": 40.515928129757555, "max": 40.52877317506276}, "gb_per_s": {"median": 1.2585025864037516, "q1": 1.257882305310684, "q3": 1.2587783421795506}, "weight_gb_per_s": 0.4195008621345839}
+  ]
+}

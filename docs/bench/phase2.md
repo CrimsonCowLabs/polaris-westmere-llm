@@ -137,3 +137,57 @@ unrolled scalar loop, gcc -O3 for ggml and rustc for the crate, with no SIMD in 
 Outage for the GPU runs: 20:34:54–20:44:53 (10 min). The service came back on
 `~/src/llama.cpp/build/bin/llama-server`, `/health` answered `ok`, and `/etc/default/llama-server`
 was byte-identical to its backup.
+
+## Kernel microbenchmark (#29)
+
+`cargo bench -p pwl-difftest --bench kernels` times each kernel against its ggml reference,
+on the same blocks (README, "Kernel crate", "Microbenchmark"). `tools/bench_compare.py OLD NEW`
+compares two results files. The baseline for Phase 3 is `docs/bench/phase2-kernels.json`,
+which is run 2 below.
+
+- **Setup.** Rows of 90 blocks (2880 elements, a gpt-oss-20b row), each multiplied with one
+  Q8_0 activation row. There are two working sets: **in-cache** is 8 MXFP4 rows (15.3 KB
+  with the activation row, in L1), and **streamed** is 64 MiB of rows read once per pass.
+  Single-threaded, pinned to **CPU 23** (`sched_setaffinity`). Every CPU in 12–23 is a
+  hyperthread sibling of one of the llama-server's CPUs 0–11 (`lscpu -e`), so this one is the
+  sibling of CPU 11, on socket 1. The service was up but idle (load average 0.7–0.9), with
+  the `schedutil` governor. Each run is 5 processes in turn, each with 101 in-cache and 15
+  streamed samples per implementation, interleaved kernel/reference. The two runs are back to
+  back at `61cc704`, 2026-12-12 05:33 and 05:34 UTC.
+- **The spread is the range of the 5 process medians**, shown in brackets. Within one
+  process the IQR is about 0.05%, but a process's address-space layout moves the median by
+  more than that. Seven single-process runs gave Rust in-cache medians of 40.06–40.16 and
+  ggml in-cache medians of 39.69 or 39.80. So one process's IQR understated run-to-run
+  variation tenfold, and two back-to-back runs didn't agree within it. Pooling processes fixes
+  that.
+
+ns per MXFP4 block (median [process medians]):
+
+| working set | impl | run 1 | run 2 | rust/ggml |
+|---|---|--:|--:|--:|
+| in-cache | rust | 40.14 [40.08–41.62] | 40.16 [40.13–40.18] | 1.009 / 1.009 |
+| in-cache | ggml | 39.80 [39.70–39.81] | 39.80 [39.80–39.81] | |
+| streamed | rust | 41.05 [40.98–42.58] | 41.05 [41.04–41.06] | 1.013 / 1.013 |
+| streamed | ggml | 40.53 [40.52–40.54] | 40.52 [40.52–40.53] | |
+
+GB/s at the median, both runs: weight + activation bytes (51 per block) / weights only (17):
+
+| working set | rust | ggml |
+|---|--:|--:|
+| in-cache | 1.270 / 0.423 | 1.281 / 0.427 |
+| streamed | 1.242 / 0.414 | 1.258–1.259 / 0.419–0.420 |
+
+- **Rust vs ggml: the Rust port is 0.9% (in cache) and 1.3% (streamed) slower than ggml's
+  scalar loop**, the same in both runs. Both are unrolled scalar code, and rustc's version is
+  284 instructions against gcc's 254 (#27). Decode showed no gap within its noise (#27,
+  "llama-bench").
+- **Run 1 vs run 2:** `bench_compare.py` gives 1.000x on all four rows, all within spread. In
+  run 1, one of the five processes landed in a slower layout for the Rust kernel (41.62 /
+  42.58 ns, +3.7%). The pooled median ignored it, and the process-median range shows it.
+- **Streamed costs only 2% more than in-cache, so the scalar kernel is compute-bound, not
+  memory-bound.** One core streams weights at 0.41 GB/s. Even all 12 decode cores at that
+  rate would read about 5 GB/s, a quarter of the roughly 21 GB/s the two sockets deliver in
+  decode. That headroom is what Phase 3's SSSE3 kernel targets. Its run is compared against
+  `docs/bench/phase2-kernels.json`.
+- Raw outputs (`run1/run2.json`, `.log`, `compare.txt`) are on the Mac Pro in
+  `~/src/pwl-issue29/bench-results/kernels/`.
