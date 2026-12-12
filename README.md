@@ -22,6 +22,18 @@ The script builds Vulkan plus an SSE4.2-only CPU backend and fails if any binary
 instruction Westmere can't run. `scripts/build-llama-stock.sh <llama.cpp dir> [build dir]` builds
 another checkout instead (into `<dir>/build` by default).
 
+## Rust toolchain
+
+The kernel crate builds with stable Rust, and its tests and benchmarks have to run on the Westmere
+host itself: the MacBook is arm64. On the Mac Pro, Rust is installed per user with rustup
+(stable **1.100.1**, `x86_64-unknown-linux-gnu`, installed 2026-12-11):
+
+```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+source ~/.cargo/env
+rustc --version
+```
+
 ## License
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
