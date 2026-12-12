@@ -191,3 +191,104 @@ GB/s at the median, both runs: weight + activation bytes (51 per block) / weight
   `docs/bench/phase2-kernels.json`.
 - Raw outputs (`run1/run2.json`, `.log`, `compare.txt`) are on the Mac Pro in
   `~/src/pwl-issue29/bench-results/kernels/`.
+
+## Phase 2 gate (#30)
+
+The whole Phase 2 pipeline, run once end to end on the patched build with the scalar port, from
+the documented commands and a fresh tree. The expected result was parity everywhere, and that
+is what it gave. This is the pipeline Phase 3's SSSE3 kernel plugs into.
+
+- **Tree.** A fresh `git clone --recurse-submodules` of `main` at `fe8420b` on the Mac Pro,
+  submodule at `0bc838c`. Every tracked file was identical to the MacBook worktree
+  (`rsync -n --checksum`). It was cloned, not rsynced, because an rsynced worktree leaves the
+  submodule without git, and `build-llama-patched.sh` and `kl_gate.py` need it (#31).
+- **Builds** (service up, CPU only): `scripts/build-kernels.sh`, `scripts/build-llama-stock.sh`
+  (363 s) and `scripts/build-llama-patched.sh` (369 s) built from scratch. Their guards passed:
+  `OK: all 122 binaries are Westmere-clean; llama.cpp 0bc838c75` for stock, and the same plus
+  `pwl_vec_dot_mxfp4_q8_0 in libggml-cpu.so.1.2.0; llama.cpp 0bc838c75 + 2 patches` for patched.
+  `cargo clippy --release --all-targets` is clean.
+
+### Step 1: differential test
+
+`cargo test --release`: 19 tests pass, 0 fail. The port matches both
+`ggml_vec_dot_mxfp4_q8_0` (the x86 function the stock build dispatches) and `_generic` bit for
+bit, the E8M0 and FP16 conversions match ggml for every input, and the harness's own
+should-fail tests (a kernel one ulp off, a kernel that writes nothing) fail as they should.
+
+### Step 2: microbenchmark
+
+`cargo bench -p pwl-difftest --bench kernels -- --out bench-results/kernels/gate.json`
+(2026-12-12 05:52 UTC, CPU 23, service up and idle), then
+`tools/bench_compare.py docs/bench/phase2-kernels.json bench-results/kernels/gate.json`.
+ns per MXFP4 block, median [process medians]:
+
+| working set | impl | baseline (#29) | gate | speed-up | within spread |
+|---|---|--:|--:|--:|---|
+| in-cache | rust | 40.16 [40.13–40.18] | 40.15 [40.12–40.16] | 1.000x | yes |
+| in-cache | ggml | 39.80 [39.80–39.81] | 39.81 [39.70–39.82] | 1.000x | yes |
+| streamed | rust | 41.05 [41.04–41.06] | 41.07 [41.05–41.07] | 1.000x | yes |
+| streamed | ggml | 40.52 [40.52–40.53] | 40.54 [40.53–40.56] | 1.000x | no |
+
+**No regression.** rust/ggml is 1.009 in cache and 1.013 streamed, as in #29. The one row
+outside its spread is ggml's own reference, 0.02 ns (0.05%) slower, with process-median ranges
+only 0.01–0.03 ns wide; the Rust rows are inside theirs.
+
+### Step 3: KL gate
+
+`python3 tools/kl_gate.py --stock build/llama-stock --candidate build/llama-patched`, service
+stopped. The stock reference was #28's, copied into this tree's default cache: the key
+(model, stock commit `0bc838c75`, corpus sha256 `17076bc1…`, args) matched, the run logged
+`reusing the stock reference logits`, and only the candidate pass ran (743 s).
+
+| candidate vs stock | mean KLD | 99% KLD | max KLD | same top p | PPL(Q)/PPL(base) | gate | exit |
+|---|--:|--:|--:|--:|--:|---|--:|
+| patched (scalar port) | 0.000000 ± 0.000000 | 0.0000 | 0.000 | 100.00 ± 0.00% | 1.0000 ± 0.0000 | PASS | 0 |
+
+**PASS, with KLD 0**: the patched build's logits equal stock's, as stock vs stock did in #28.
+
+### Step 4: config A/B replay
+
+`tools/config_ab.py --decode-pass --decode-requests 3` on the full Phase 0 session (20
+requests), both configs the live Phase 1 `LLAMA_ARGS` and env file, with
+`--config-env stock=LLAMA_BIN=…/build/llama-stock/bin/llama-server` and
+`--config-env patched=LLAMA_BIN=…/build/llama-patched/bin/llama-server`. A watcher logged
+`/proc/<MainPID>/exe` for every server process: each arm ran its own binary, and the patched
+servers logged `MXFP4 vec_dot = pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)` at startup. Run 1 was
+stock then patched; the paired decode rates in it leaned to stock (below), so run 2 repeated
+it in the other order, for stock, patched, patched, stock.
+
+| Config | session TTFT | TTFT median | p90 | cold turn | warm median | warm total | peak VRAM | fdinfo gap | GTT growth | decode (3 req.) |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Phase 1 baseline (#16, hand-built) | 201 s | 7.4 s | 18.3 s | 56.1 s | 6.9 s | 137.4 s | 7699 MiB | 0 | – | 4.65 tok/s |
+| stock, run 1 | 201 s | 7.4 s | 18.4 s | 56.0 s | 6.9 s | 137.4 s | 7699 MiB | 0 | +594 MiB | 4.45 tok/s |
+| patched, run 1 | 201 s | 7.4 s | 18.3 s | 55.9 s | 6.9 s | 137.5 s | 7699 MiB | 0 | +594 MiB | 4.47 tok/s |
+| patched, run 2 | 201 s | 7.4 s | 18.4 s | 55.8 s | 6.9 s | 137.2 s | 7699 MiB | 0 | +594 MiB | 4.54 tok/s |
+| stock, run 2 | 201 s | 7.4 s | 18.5 s | 55.9 s | 6.9 s | 137.6 s | 7699 MiB | 0 | +594 MiB | 4.48 tok/s |
+
+Uncapped decode per request (first 3 requests, t/s): stock 4.34 / 4.45 / 4.57 and
+4.37 / 4.62 / 4.48; patched 4.28 / 4.47 / 4.48 and 4.32 / 4.59 / 4.54.
+
+- **Prefill is identical**, to the tenth of a second, and so is the Phase 1 baseline: session
+  TTFT 201 s, warm median 6.9 s and cold turn 56 s in all four arms. Prefill runs on the GPU,
+  which the patch doesn't touch.
+- **No spill.** The fdinfo gap is 0 in every arm, with the same peak VRAM as #16. GTT grows the
+  usual 594 MiB (#15).
+- **Decode is at parity within run-to-run noise.** The 3-request medians are 4.45 / 4.48 for
+  stock and 4.47 / 4.54 for patched. Every arm is under #16's 4.65, stock as much as patched:
+  replies aren't greedy, so their lengths and rates vary between runs (#25 saw 4.40–4.58 on
+  the same setup). The 8-token decode rates of the capped pass, paired request by request,
+  were 1.7% lower for patched in run 1 (16 of 20 requests), which is why run 2 was done. In
+  run 2 the ratio was 1.001 (8 of 20 lower), and with each request's two runs averaged the paired median is −0.4%. That
+  is what #27 saw (tg64 1.2% under, inside stock's range; CPU-only no gap), and in the
+  direction of the port's 1.0–1.3% per-block cost in step 2, but not resolvable from noise
+  here.
+
+Outage: 2026-12-11 21:53:24–22:30:22 PST (37 min): the KL gate, run 1, and after a 35 s
+return of the live service (22:17:35–22:18:11), run 2. Each run's `EXIT` trap restored
+`/etc/default/llama-server` from its backup and restarted the unit. Afterwards `/health`
+answered `ok`, the server was `~/src/llama.cpp/build/bin/llama-server` again, and the env file
+was byte-identical to the backup (`cmp`). Raw outputs are on the Mac Pro in
+`~/src/pwl-issue30/` (`out/`, `bench-results/`).
+
+**Gate result: PASS.** Bit-identical kernel, KLD 0, no microbenchmark regression against
+#29's baseline, and the replay at parity with stock and with the Phase 1 baseline.

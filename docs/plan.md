@@ -1,7 +1,7 @@
 # Mac Pro 5,1 local LLM — plan
 
-Status: agreed 2026-12-09. Host installed 2026-12-10. Phase 0 is done. Phase 1's config
-is chosen (2026-12-11, #16) and only its live session is left. Phase 2 is next.
+Status: agreed 2026-12-09. Host installed 2026-12-10. Phases 0 and 1 are done. Phase 2's
+pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3 is next.
 
 ## Goal
 
@@ -272,6 +272,16 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      with perf showing every CPU MXFP4 dot product in the crate. Decode is within noise: llama-bench
      tg64 4.50 ± 0.02 vs 4.55 ± 0.05, CPU-only tg32 2.77 ± 0.04 vs 2.74 ± 0.02. Patch layout and
      the bump procedure are in the README, "Patch set".
+   - Kernel microbenchmark done (#29): `cargo bench -p pwl-difftest --bench kernels`, compared
+     with `tools/bench_compare.py`; the scalar baseline is `docs/bench/phase2-kernels.json`.
+   - **Phase 2 gate passed (#30, `docs/bench/phase2.md`, "Phase 2 gate").** The whole pipeline,
+     run once from the documented commands on a fresh clone, gave parity everywhere: the
+     differential tests pass (bit-identical), the microbenchmark matches #29's baseline (1.000x
+     on every row), the KL gate passes with KLD 0, and the replay of the Phase 0 session on the
+     patched `llama-server` matches stock and the Phase 1 baseline: session TTFT 201 s, warm
+     median 6.9 s, cold turn 56 s, no spill (fdinfo gap 0). Decode is at parity within noise
+     over an interleaved repeat (3-request medians 4.45–4.48 stock, 4.47–4.54 patched).
+     Phase 3's SSSE3 kernel plugs into this pipeline. Host sync from a worktree: #31.
 3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path, currently scalar.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
 5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.
