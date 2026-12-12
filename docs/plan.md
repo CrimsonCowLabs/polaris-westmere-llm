@@ -228,7 +228,7 @@ Each phase is gated on benchmarks. Reorder if the data says so.
    - Live session (2026-12-11), Phase 0 → Phase 1: warm-turn TTFT median 7.5 → 3.9 s, cold
      first turn 128.6 → 56.7 s, decode 4.56 → 4.60 tok/s. The first request of turn 2 re-prefilled
      the whole prompt (124 s), because the gpt-oss template drops earlier reasoning; see #23.
-   - Remaining: post the summary on #2. No step needed code. The follow-ups are linked from
+   - Summary posted on #2; #2 and #16 closed 2026-12-11. No step needed code. The follow-ups are linked from
      #3–#8 and #23.
 2. **Infrastructure**
    - Rust crate, C ABI, submodule and patch hooks.

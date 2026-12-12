@@ -726,9 +726,9 @@ Phase 1 needed no code. The findings that will need code, and where they are lin
 | VRAM grows with context depth, and a spill near 64k aborts in `sched_copy_experts`. Every Vulkan or buffer change needs the 61k `vram-fit.sh` check | #15 | #8 |
 | Phase 1 already built the harness and gates: replay, config A/B with the fdinfo spill check, the compaction session, and the KL gate for config changes. A llama.cpp upgrade must re-run checkpoint placement (#12), the template check (#11), the offload crossover (#13) and the 61k fit (#15) | #11–#15 | #3 |
 
-### Draft summary for #2 (post after the live session)
+### Summary posted on #2
 
-Filled in from the live session. Post this on #2.
+Posted on #2 on 2026-12-11, which closed it along with #16.
 
 ```markdown
 ## Phase 1 results: configuration only, no code
