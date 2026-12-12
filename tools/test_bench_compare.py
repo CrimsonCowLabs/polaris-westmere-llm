@@ -74,9 +74,16 @@ class Main(unittest.TestCase):
         code, _, err = self.run_main("{not json", results(row()))
         self.assertEqual(code, 2)
 
+    def test_a_row_missing_its_statistics_exits_2(self):
+        broken = results({"kernel": "mxfp4_q8_0", "impl": "rust", "working_set": "streamed"})
+        code, _, err = self.run_main(broken, results(row()))
+        self.assertEqual(code, 2)
+        self.assertIn("ns_per_block", err)
+
     def test_needs_exactly_two_files(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(main(["one.json"]), 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as e:
+            main(["one.json"])
+        self.assertEqual(e.exception.code, 2)
 
 
 if __name__ == "__main__":

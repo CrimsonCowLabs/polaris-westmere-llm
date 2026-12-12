@@ -136,7 +136,7 @@ fn repeated<B: Block>(b: B, n: usize) -> Vec<B> {
     vec![b; n / B::QK]
 }
 
-fn call_vec_dot<X: Block, Y: Block>(f: VecDotFn, x: &[X], y: &[Y], n: usize, fill: u8) -> u32 {
+pub(crate) fn call_vec_dot<X: Block, Y: Block>(f: VecDotFn, x: &[X], y: &[Y], n: usize, fill: u8) -> u32 {
     let mut s = f32::from_bits(u32::from_ne_bytes([fill; 4]));
     // SAFETY: x and y hold n elements each; nrc = 1, so the strides are unused.
     unsafe {

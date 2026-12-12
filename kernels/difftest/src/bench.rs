@@ -14,13 +14,12 @@
 //! hits both equally. It reports ns per weight block and GB/s, the weight and activation bytes
 //! the kernel reads per second ([`bytes_per_block`]), as median and quartiles.
 
-use core::ffi::{c_int, c_void};
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blocks::Block;
-use crate::{Rng, ggml_ref};
+use crate::{Rng, call_vec_dot, ggml_ref};
 use pwl_kernels::ggml::VecDotFn;
 
 /// Order statistics of a set of samples. Quartiles interpolate linearly between the closest
@@ -102,10 +101,27 @@ pub struct Measurement {
     /// Weights and activations, in bytes.
     pub working_set_bytes: usize,
     pub row_blocks: usize,
+    /// Weight + activation bytes the kernel reads per weight block: what GB/s counts.
     pub bytes_per_block: usize,
+    /// The weight bytes alone: in the streamed set the only bytes that come from RAM.
+    pub weight_bytes_per_block: usize,
     /// Timed samples per implementation.
     pub samples: usize,
     pub ns_per_block: Summary,
+}
+
+impl Measurement {
+    /// GB/s at the median and quartiles of ns/block. Fewer ns is more GB/s, so GB/s's lower
+    /// quartile comes from ns's upper one.
+    pub fn gb_per_s(&self) -> (f64, f64, f64) {
+        let ns = &self.ns_per_block;
+        let g = |ns| gb_per_s(self.bytes_per_block, ns);
+        (g(ns.median), g(ns.q3), g(ns.q1))
+    }
+
+    pub fn weight_gb_per_s(&self) -> f64 {
+        gb_per_s(self.weight_bytes_per_block, self.ns_per_block.median)
+    }
 }
 
 /// A results file: JSON, one line per measurement, so two files diff line by line.
@@ -115,28 +131,29 @@ pub fn results_json(meta: &Meta, results: &[Measurement]) -> String {
         .iter()
         .map(|m| {
             let ns = &m.ns_per_block;
-            let gbps = |ns: f64| json_num(gb_per_s(m.bytes_per_block, ns));
+            let (g_median, g_q1, g_q3) = m.gb_per_s();
             format!(
                 "    {{\"kernel\": {}, \"impl\": {}, \"working_set\": {}, \"working_set_bytes\": {}, \
-                 \"row_blocks\": {}, \"bytes_per_block\": {}, \"samples\": {}, \
+                 \"row_blocks\": {}, \"bytes_per_block\": {}, \"weight_bytes_per_block\": {}, \"samples\": {}, \
                  \"ns_per_block\": {{\"median\": {}, \"q1\": {}, \"q3\": {}, \"min\": {}, \"max\": {}}}, \
-                 \"gb_per_s\": {{\"median\": {}, \"q1\": {}, \"q3\": {}}}}}",
+                 \"gb_per_s\": {{\"median\": {}, \"q1\": {}, \"q3\": {}}}, \"weight_gb_per_s\": {}}}",
                 json_str(&m.kernel),
                 json_str(m.imp),
                 json_str(m.working_set.name()),
                 m.working_set_bytes,
                 m.row_blocks,
                 m.bytes_per_block,
+                m.weight_bytes_per_block,
                 m.samples,
                 json_num(ns.median),
                 json_num(ns.q1),
                 json_num(ns.q3),
                 json_num(ns.min),
                 json_num(ns.max),
-                // Fewer ns is more GB/s, so GB/s's lower quartile is ns's upper one.
-                gbps(ns.median),
-                gbps(ns.q3),
-                gbps(ns.q1),
+                json_num(g_median),
+                json_num(g_q1),
+                json_num(g_q3),
+                json_num(m.weight_gb_per_s()),
             )
         })
         .collect();
@@ -198,9 +215,9 @@ pub const DEFAULT_CPU: usize = 23;
 /// How much to time. [`Config::default`] is what the recorded runs use.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
-    /// Weight rows in the in-cache working set: 8 × 1530 B + one 3060 B activation row
-    /// for MXFP4 × Q8_0, well inside the 32 KB L1d.
-    pub in_cache_rows: usize,
+    /// Weight bytes in the in-cache working set (whole rows, at least one). 12 KiB is 8
+    /// MXFP4 rows (12 240 B), plus a 3060 B Q8_0 activation row: well inside the 32 KB L1d.
+    pub in_cache_bytes: usize,
     /// Weight bytes in the streamed working set: several times the 12 MB L3.
     pub streamed_bytes: usize,
     pub in_cache_samples: usize,
@@ -212,7 +229,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            in_cache_rows: 8,
+            in_cache_bytes: 12 << 10,
             streamed_bytes: 64 << 20,
             in_cache_samples: 201,
             streamed_samples: 31,
@@ -249,27 +266,15 @@ impl<X: Block, Y: Block> VecDotData<X, Y> {
         size_of_val(self.x.as_slice()) + size_of_val(self.y.as_slice())
     }
 
-    fn call(&self, f: VecDotFn, row: usize) -> f32 {
+    /// The result's bits.
+    fn call(&self, f: VecDotFn, row: usize) -> u32 {
         let x = &self.x[row * ROW_BLOCKS..(row + 1) * ROW_BLOCKS];
-        let mut s = 0f32;
-        // SAFETY: x and y hold n elements each; nrc = 1, so the strides are unused.
-        unsafe {
-            f(
-                (ROW_BLOCKS * X::QK) as c_int,
-                &mut s,
-                size_of::<f32>(),
-                black_box(x.as_ptr()).cast::<c_void>(),
-                size_of_val(x),
-                black_box(self.y.as_ptr()).cast::<c_void>(),
-                size_of_val(self.y.as_slice()),
-                1,
-            )
-        };
-        s
+        call_vec_dot(f, x, &self.y, ROW_BLOCKS * X::QK, 0)
     }
 
     /// `reps` passes over every row; returns ns per block.
     fn time(&self, f: VecDotFn, reps: usize) -> f64 {
+        // Through black_box, neither function can be inlined or its calls elided.
         let f = black_box(f);
         let start = Instant::now();
         for _ in 0..reps {
@@ -296,7 +301,7 @@ impl Bench {
         let mut rng = Rng(Rng::DEFAULT_SEED);
         let row_bytes = ROW_BLOCKS * size_of::<X>();
         let sets = [
-            (WorkingSet::InCache, self.cfg.in_cache_rows, self.cfg.in_cache_samples),
+            (WorkingSet::InCache, (self.cfg.in_cache_bytes / row_bytes).max(1), self.cfg.in_cache_samples),
             (WorkingSet::Streamed, self.cfg.streamed_bytes.div_ceil(row_bytes), self.cfg.streamed_samples),
         ];
         for (ws, rows, samples) in sets {
@@ -304,17 +309,19 @@ impl Bench {
             // Time the pair the differential tests check, or the numbers mean nothing.
             for row in 0..rows.min(64) {
                 let (k, r) = (data.call(rust, row), data.call(reference, row));
-                assert!(k.to_bits() == r.to_bits(), "{kernel}: kernel {k} != reference {r} on row {row}: run cargo test");
+                assert!(k == r, "{kernel}: kernel {k:#010x} != reference {r:#010x} on row {row}: run cargo test");
             }
             let reps = match ws {
                 WorkingSet::InCache => {
-                    // Warm up (clocks, caches, branch predictors), then size a sample.
+                    // Warm up (clocks, caches, branch predictors), then size a sample so the
+                    // faster of the two takes at least in_cache_sample_time.
                     let warm = Instant::now();
                     while warm.elapsed() < Duration::from_millis(200) {
                         data.time(rust, 16);
                         data.time(reference, 16);
                     }
-                    let per_pass = data.time(reference, 64) * (rows * ROW_BLOCKS) as f64;
+                    let fastest = data.time(rust, 64).min(data.time(reference, 64));
+                    let per_pass = fastest * (rows * ROW_BLOCKS) as f64;
                     ((self.cfg.in_cache_sample_time.as_nanos() as f64 / per_pass).ceil() as usize).max(1)
                 }
                 WorkingSet::Streamed => {
@@ -325,48 +332,46 @@ impl Bench {
                     1
                 }
             };
-            let (mut a, mut b) = (Vec::with_capacity(samples), Vec::with_capacity(samples));
+            let (mut rust_ns, mut ggml_ns) = (Vec::with_capacity(samples), Vec::with_capacity(samples));
             for i in 0..samples {
-                // ABBA: each goes first half the time.
+                // Interleaved, ABBA: each goes first half the time, so drift and any
+                // first-of-the-pair effect hit both equally.
                 if i % 2 == 0 {
-                    a.push(data.time(rust, reps));
-                    b.push(data.time(reference, reps));
+                    rust_ns.push(data.time(rust, reps));
+                    ggml_ns.push(data.time(reference, reps));
                 } else {
-                    b.push(data.time(reference, reps));
-                    a.push(data.time(rust, reps));
+                    ggml_ns.push(data.time(reference, reps));
+                    rust_ns.push(data.time(rust, reps));
                 }
             }
-            for (imp, ns) in [("rust", &a), ("ggml", &b)] {
-                self.results.push(Measurement {
+            let mut medians = [0f64; 2];
+            for (i, (imp, ns)) in [("rust", &rust_ns), ("ggml", &ggml_ns)].into_iter().enumerate() {
+                let m = Measurement {
                     kernel: kernel.into(),
                     imp,
                     working_set: ws,
                     working_set_bytes: data.bytes(),
                     row_blocks: ROW_BLOCKS,
                     bytes_per_block: bytes_per_block::<X, Y>(),
+                    weight_bytes_per_block: size_of::<X>(),
                     samples,
                     ns_per_block: Summary::of(ns),
-                });
+                };
+                print_measurement(&m);
+                medians[i] = m.ns_per_block.median;
+                self.results.push(m);
             }
-            let [r, g] = &self.results[self.results.len() - 2..] else { unreachable!() };
-            for m in [r, g] {
-                print_measurement(m);
-            }
-            println!(
-                "{:<12} {:<9} rust/ggml time {:.3}\n",
-                "",
-                "",
-                r.ns_per_block.median / g.ns_per_block.median
-            );
+            println!("{:<23} rust/ggml time {:.3}\n", "", medians[0] / medians[1]);
         }
     }
 }
 
 fn print_measurement(m: &Measurement) {
     let ns = &m.ns_per_block;
-    let gbps = |ns| gb_per_s(m.bytes_per_block, ns);
+    let (g_median, g_q1, g_q3) = m.gb_per_s();
     println!(
-        "{:<12} {:<9} {:<4}  ns/block {:7.2} [IQR {:.2}-{:.2}, min-max {:.2}-{:.2}]  GB/s {:6.3} [IQR {:.3}-{:.3}]",
+        "{:<12} {:<9} {:<4}  ns/block {:7.2} [IQR {:.2}-{:.2}, min-max {:.2}-{:.2}]  \
+         GB/s {:6.3} [IQR {:.3}-{:.3}], weights only {:.3}",
         m.kernel,
         m.working_set.name(),
         m.imp,
@@ -375,9 +380,10 @@ fn print_measurement(m: &Measurement) {
         ns.q3,
         ns.min,
         ns.max,
-        gbps(ns.median),
-        gbps(ns.q3),
-        gbps(ns.q1)
+        g_median,
+        g_q1,
+        g_q3,
+        m.weight_gb_per_s()
     );
 }
 
@@ -478,6 +484,14 @@ pub fn run(register: impl FnOnce(&mut Bench)) {
         eprintln!("ERROR: {e}");
         std::process::exit(2);
     }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("ERROR: pinning to a CPU is implemented for Linux only; results would be unpinned");
+        std::process::exit(2);
+    }
+    if cpu < 12 {
+        eprintln!("WARNING: CPU {cpu} is one the live llama-server decodes on (0-11); use 12-23");
+    }
 
     let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
     let meta = Meta {
@@ -550,8 +564,9 @@ mod tests {
             working_set_bytes: 1 << 26,
             row_blocks: 90,
             bytes_per_block: 51,
+            weight_bytes_per_block: 17,
             samples: 3,
-            ns_per_block: Summary { min: 10.2, q1: 17.0, median: 25.5, q3: 51.0, max: 102.0 },
+            ns_per_block: Summary { min: 10.2, q1: 17.0, median: 34.0, q3: 51.0, max: 102.0 },
         }
     }
 
@@ -567,9 +582,10 @@ mod tests {
         };
         let json = results_json(&meta, &[sample_measurement("rust"), sample_measurement("ggml")]);
         // GB/s's quartiles come from the opposite ns quartiles: 51 / 51 = 1, 51 / 17 = 3.
+        // Weight GB/s counts the 17 weight bytes only: 17 / 34 = 0.5.
         let row = |imp| {
             format!(
-                r#"    {{"kernel": "mxfp4_q8_0", "impl": "{imp}", "working_set": "streamed", "working_set_bytes": 67108864, "row_blocks": 90, "bytes_per_block": 51, "samples": 3, "ns_per_block": {{"median": 25.5, "q1": 17, "q3": 51, "min": 10.2, "max": 102}}, "gb_per_s": {{"median": 2, "q1": 1, "q3": 3}}}}"#
+                r#"    {{"kernel": "mxfp4_q8_0", "impl": "{imp}", "working_set": "streamed", "working_set_bytes": 67108864, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 3, "ns_per_block": {{"median": 34, "q1": 17, "q3": 51, "min": 10.2, "max": 102}}, "gb_per_s": {{"median": 1.5, "q1": 1, "q3": 3}}, "weight_gb_per_s": 0.5}}"#
             )
         };
         let expected = format!(

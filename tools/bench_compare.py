@@ -9,6 +9,7 @@ two runs' interquartile ranges overlap ("within spread": no change the runs can 
 apart). Exit 0, or 2 if a file can't be read or isn't a results file.
 """
 
+import argparse
 import json
 import sys
 
@@ -39,10 +40,20 @@ def compare(old, new):
 
 
 def load(path):
+    """A results file, checked for everything compare() reads."""
     with open(path) as f:
         doc = json.load(f)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
         raise ValueError(f"not a {SCHEMA} results file")
+    for i, r in enumerate(doc.get("results", ())):
+        try:
+            _key(r)
+            ns = r["ns_per_block"]
+            if not all(isinstance(ns[q], (int, float)) for q in ("median", "q1", "q3")):
+                raise TypeError("a non-numeric statistic")
+        except (KeyError, TypeError) as e:
+            raise ValueError(f"result {i}: missing or bad {e} (needs kernel, impl, "
+                             f"working_set and ns_per_block median/q1/q3)") from None
     return doc
 
 
@@ -55,10 +66,12 @@ def _num(x, fmt):
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2:
-        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
-        return 2
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("old", help="the earlier results file (the baseline)")
+    ap.add_argument("new", help="the later results file")
+    args = ap.parse_args(argv)
+    argv = [args.old, args.new]
     docs = []
     for path in argv:
         try:

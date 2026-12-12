@@ -148,14 +148,17 @@ python3 tools/bench_compare.py bench-results/kernels/run1.json bench-results/ker
 - It runs single-threaded, pinned to one CPU (`--cpu N`, default 23). The live llama-server
   decodes on CPUs 0–11, and every CPU in 12–23 is a hyperthread sibling of one of those, so
   check that the service is idle. Each kernel runs on rows of 90 blocks (a gpt-oss-20b row) in
-  two working sets. **in-cache** is 8 weight rows that stay in L1, which gives the compute
-  ceiling. **streamed** is 64 MiB of weight rows, several times the L3, read once per pass,
-  as in decode. Both sets multiply a single activation row. The harness warms up, then takes
-  201 in-cache and 31 streamed samples per implementation, alternating kernel and reference.
-  It prints the median ns per weight block with the IQR and min–max, and GB/s, which counts
-  the weight plus activation bytes read per block (51 for MXFP4 × Q8_0). For context, decode
-  on this host is memory-bound at about 21 GB/s across both sockets, and one core's share is
-  far lower.
+  two working sets. **in-cache** is 12 KiB of weight rows (8 MXFP4 rows) that stay in L1,
+  which gives the compute ceiling. **streamed** is 64 MiB of weight rows, several times the
+  L3, read once per pass, as in decode. Both sets multiply a single activation row, as decode
+  does, so the activations stay in cache. The harness checks that kernel and reference agree
+  bit for bit on the data, warms up, then takes 201 in-cache and 31 streamed samples per
+  implementation, interleaved (kernel, reference, reference, kernel, ...). It prints the
+  median ns per weight block with the IQR and min–max, and GB/s. **GB/s** counts the weight
+  plus activation bytes the kernel reads per block (51 for MXFP4 × Q8_0). **weights only**
+  counts the weight bytes (17), which in the streamed set are the only bytes that come from
+  RAM. Compare that number with the memory system: decode on this host is memory-bound at
+  about 21 GB/s across both sockets, and one core's share is far lower.
 - The results file is JSON (`pwl-kernel-bench/1`), with one line per kernel × implementation
   × working set, and records the host, CPU, governor, git sha and date. `--out` paths are
   relative to the repo root, and the default is `bench-results/kernels/<UTC date>.json`. Set
