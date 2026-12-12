@@ -134,10 +134,41 @@ scripts/build-kernels.sh          # libpwl_kernels.a + pwl_kernels.o, Westmere g
 `PWL_DIFFTEST_SEED=<u64> cargo test --release` reruns the differential tests on other random
 data. A failure prints the seed and the first differing rows.
 
+### Microbenchmark
+
+`kernels/difftest/benches/kernels.rs` times each kernel against its ggml reference, on the same
+blocks, with the same reference build as the differential tests. On the Mac Pro, from the repo
+root:
+
+```sh
+cargo bench -p pwl-difftest --bench kernels -- --out bench-results/kernels/run1.json
+python3 tools/bench_compare.py bench-results/kernels/run1.json bench-results/kernels/run2.json
+```
+
+- It runs single-threaded, pinned to one CPU (`--cpu N`, default 23). The live llama-server
+  decodes on CPUs 0–11, and every CPU in 12–23 is a hyperthread sibling of one of those, so
+  check that the service is idle. Each kernel runs on rows of 90 blocks (a gpt-oss-20b row) in
+  two working sets. **in-cache** is 8 weight rows that stay in L1, which gives the compute
+  ceiling. **streamed** is 64 MiB of weight rows, several times the L3, read once per pass,
+  as in decode. Both sets multiply a single activation row. The harness warms up, then takes
+  201 in-cache and 31 streamed samples per implementation, alternating kernel and reference.
+  It prints the median ns per weight block with the IQR and min–max, and GB/s, which counts
+  the weight plus activation bytes read per block (51 for MXFP4 × Q8_0). For context, decode
+  on this host is memory-bound at about 21 GB/s across both sockets, and one core's share is
+  far lower.
+- The results file is JSON (`pwl-kernel-bench/1`), with one line per kernel × implementation
+  × working set, and records the host, CPU, governor, git sha and date. `--out` paths are
+  relative to the repo root, and the default is `bench-results/kernels/<UTC date>.json`. Set
+  `PWL_BENCH_GIT_SHA` when running from a copy without `.git`. `tools/bench_compare.py OLD NEW`
+  prints the speed-up per row (old / new median) and whether the two runs' IQRs overlap. The
+  Phase 2 scalar baseline is `docs/bench/phase2-kernels.json`.
+
 Adding a kernel needs no harness change: export it from `kernels/src/lib.rs` (plus its line in
-`pwl_kernels.h`), declare its ggml reference in `kernels/difftest/src/ggml_ref.rs`, and add a test
-in `kernels/difftest/tests/` that calls `check_vec_dot` or `check_quantize_row`. A new block type
-also needs a `Block` impl (random blocks + edge cases) in `kernels/difftest/src/blocks.rs`.
+`pwl_kernels.h`), declare its ggml reference in `kernels/difftest/src/ggml_ref.rs`, add a test
+in `kernels/difftest/tests/` that calls `check_vec_dot` or `check_quantize_row`, and add one
+line to `kernels/difftest/benches/kernels.rs` with the same pair (`b.vec_dot::<X, Y>(name,
+kernel, reference)`). A new block type also needs a `Block` impl (random blocks + edge cases)
+in `kernels/difftest/src/blocks.rs`, which both the tests and the benchmark use.
 
 When you sync a working copy from the MacBook, don't preserve mtimes (`rsync -rlp --checksum`,
 not `rsync -a`). An older mtime on a changed file makes cargo keep a stale build.

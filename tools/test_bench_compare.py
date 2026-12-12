@@ -1,0 +1,83 @@
+import contextlib
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from bench_compare import compare, main
+
+
+def row(impl="rust", ws="streamed", median=40.0, q1=39.0, q3=41.0, kernel="mxfp4_q8_0"):
+    return {"kernel": kernel, "impl": impl, "working_set": ws,
+            "ns_per_block": {"median": median, "q1": q1, "q3": q3,
+                             "min": q1 - 1, "max": q3 + 1}}
+
+
+def results(*rows, sha="abc"):
+    return {"schema": "pwl-kernel-bench/1", "git_sha": sha, "results": list(rows)}
+
+
+class Compare(unittest.TestCase):
+    def test_speedup_is_old_time_over_new_time(self):
+        [c] = compare(results(row(median=40.0)), results(row(median=20.0)))
+        self.assertEqual(c["key"], ("mxfp4_q8_0", "rust", "streamed"))
+        self.assertEqual((c["old"], c["new"], c["speedup"]), (40.0, 20.0, 2.0))
+
+    def test_overlapping_interquartile_ranges_are_within_spread(self):
+        old = results(row(median=40.0, q1=39.0, q3=41.0))
+        [c] = compare(old, results(row(median=41.5, q1=41.0, q3=42.0)))
+        self.assertTrue(c["within_spread"])
+
+    def test_disjoint_interquartile_ranges_are_a_real_change(self):
+        old = results(row(median=40.0, q1=39.0, q3=41.0))
+        [c] = compare(old, results(row(median=42.0, q1=41.5, q3=43.0)))
+        self.assertFalse(c["within_spread"])
+        [c] = compare(old, results(row(median=37.0, q1=36.0, q3=38.5)))
+        self.assertFalse(c["within_spread"])
+
+    def test_a_row_in_one_file_only_is_listed_without_a_ratio(self):
+        old = results(row(kernel="gone"), row())
+        new = results(row(), row(kernel="added"))
+        by_kernel = {c["key"][0]: c for c in compare(old, new)}
+        self.assertEqual(set(by_kernel), {"gone", "mxfp4_q8_0", "added"})
+        self.assertEqual((by_kernel["gone"]["new"], by_kernel["gone"]["speedup"]), (None, None))
+        self.assertEqual((by_kernel["added"]["old"], by_kernel["added"]["speedup"]), (None, None))
+
+
+class Main(unittest.TestCase):
+    def run_main(self, *docs):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, doc in enumerate(docs):
+                p = Path(d) / f"{i}.json"
+                p.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+                paths.append(str(p))
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main(paths)
+            return code, out.getvalue(), err.getvalue()
+
+    def test_prints_the_speedup_per_row(self):
+        code, out, _ = self.run_main(results(row(median=40.0), sha="old1"),
+                                     results(row(median=20.0), sha="new2"))
+        self.assertEqual(code, 0)
+        self.assertIn("old1", out)
+        self.assertIn("new2", out)
+        [line] = [l for l in out.splitlines() if l.startswith("mxfp4_q8_0")]
+        self.assertEqual(line.split()[:6], ["mxfp4_q8_0", "rust", "streamed", "40.00", "20.00", "2.000x"])
+
+    def test_a_file_that_is_not_a_results_file_exits_2(self):
+        code, _, err = self.run_main({"results": []}, results(row()))
+        self.assertEqual(code, 2)
+        self.assertIn("pwl-kernel-bench", err)
+        code, _, err = self.run_main("{not json", results(row()))
+        self.assertEqual(code, 2)
+
+    def test_needs_exactly_two_files(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["one.json"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

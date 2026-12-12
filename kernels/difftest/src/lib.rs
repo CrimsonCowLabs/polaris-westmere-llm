@@ -14,6 +14,7 @@
 
 use core::ffi::{c_int, c_void};
 
+pub mod bench;
 pub mod blocks;
 pub mod ggml_ref;
 
