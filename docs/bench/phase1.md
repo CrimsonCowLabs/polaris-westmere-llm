@@ -686,6 +686,99 @@ Phase 0's recording didn't show this, because its turn 1 had not ended with a fi
 turn 2 began. Any multi-turn session will pay it, once per user turn after a finished turn. #23
 tracks the checkpoint and template options.
 
+#### Root cause: the checkpoint count cap evicts turn 1's early checkpoints (#32)
+
+**Reproduced in a replay.** `tools/config_ab.py` replayed the live recording on the Phase 1
+config plus `-lv 4` (trace logging), with `--journal` to keep the service log, and
+`tools/checkpoint_log.py` read the checkpoint lifecycle out of that log:
+
+```sh
+python3 tools/config_ab.py --session bench-results/sessions/phase1-live.jsonl \
+    --config 'phase1-trace=-lv 4' --journal --out bench-results/issue32
+python3 tools/checkpoint_log.py bench-results/issue32/journal-phase1-trace.log
+```
+
+Request 28 reused 0 tokens and re-prefilled 21 374 in 123.1 s (live: 123.7 s). The other
+requests reused the cache as they did live. Their cached counts differ after a long live reply,
+because the replay caps generation at 8 tokens and the next request prefills the reply instead
+(request 6: 16 042 cached vs 16 783 live). The checkpoints that matter were created and evicted
+at the same positions and in the same requests as in the live journal (table below). Session
+TTFT 360 s, peak VRAM 7697 MiB, no spill. The raw journal holds
+prompt text and stays on the host; only these numbers are kept.
+
+**Divergence point: token 11 692**, the end of request 1's prompt, where turn 1's first
+assistant message starts. Tokenizing the rendered prompts gives the same number: request 28
+shares exactly request 1's 11 692 tokens with request 27, and nothing after them.
+
+**How checkpoints are made** (`server-context.cpp` at `0bc838c`). Each request creates:
+- one at the start of its uncached part (the cached prefix it resumed from);
+- one 4 tokens before the end of its prompt, and one 2052 tokens before the end (`4 + n_ubatch`
+  with `-ub 2048`) if the request prefills more than that;
+- one at a user-message start, if it is the last user message or more than
+  `--checkpoint-min-step` (8192) past the last checkpoint.
+
+Each is 3.0 MiB (the SWA layers' KV, about 2.3k positions), held in host RAM. Before adding
+one, `create_checkpoint()` does two things, in this order:
+1. **Thinning** ("erasing context checkpoint too close to a later one", trace level): it keeps
+   the oldest checkpoint, every checkpoint within `--checkpoint-min-step` of the current
+   position, and, further back, one per min-step span. Turn 1 spans only 11.7k → 24.6k tokens,
+   so almost everything is "within 8192 of now" and thinning drops little.
+2. **The count cap** ("erasing old context checkpoint", warning level): while 32
+   (`--ctx-checkpoints`) are held, it erases the **front** of the list, the oldest. It doesn't
+   spare the oldest checkpoint that thinning keeps.
+
+Turn 1's requests are short (median ~185 new tokens in the replay) and each adds two checkpoints, so 32
+checkpoints cover only the last ~6k tokens of the session. The cap was first hit at request 16,
+and from then on every request evicted the oldest one or two:
+
+| Request | cached | created (n_tokens) | removed (n_tokens, why) | held after: count, span |
+|--:|--:|---|---|---|
+| 1 | 0 | 9644, 11627, 11688 | – | 3: 9644–11688 |
+| 15 | 19026 | 19026, 19188 | – | 31: 9644–19188 |
+| 16 | 19198 | 19198, 19370 | 9644 cap | 32: 11627–19370 |
+| 17 | 19377 | 19377, 20017 | 11627 cap; 11699, 11749, 11756 thinned | 30: 11688–20017 |
+| 18 | 20024 | 20024, 20982 | 11843, 11854 thinned | 30: 11688–20982 |
+| 19 | 20989 | 20989, 21175 | – | 32: 11688–21175 |
+| 20 | 21183 | 21183, 21332 | **11688 cap**, 13667 cap | 32: 13987–21332 |
+| 21–27 | | two each | the two oldest each (cap) | 32: 18367–24618 after 27 |
+| 28 | **0** | 11627, 19326, 21345, 21370 | all 32 invalidated | 4: 11627–21370 |
+
+Checkpoints that ever sat at or before the divergence point (token 11 692):
+
+| n_tokens | created in | evicted in | live journal |
+|--:|--:|---|---|
+| 9644 | request 1 (2052 before its end) | request 16 (cap) | request 16 |
+| 11627 | request 1 (its user message) | request 17 (cap) | request 17 |
+| 11688 | request 1 (4 before its end) | request 20 (cap) | request 20 |
+
+When request 28 arrived, the slot held 32 checkpoints from 18 367 to 24 618, all past the
+divergence point. `get_reuse()` found none it could use, so the server re-prefilled from 0
+("forcing full prompt re-processing") and dropped all 32 as invalidated. The 11 688 checkpoint
+alone would have saved 11 688 tokens (pos_max 11 687 ≤ 11 692, pos_min 9384 below the reuse
+threshold 11 566), leaving ~9.7k to prefill instead of 21.4k. `--cache-ram` didn't help
+either: it holds states of other prompts, and none of them was a closer match.
+
+**The working explanation in #32 holds, with corrections:**
+- Confirmed: the count cap (32) evicts the oldest checkpoint first, and that removed every
+  checkpoint at or before the divergence point during turn 1 (requests 16, 17 and 20, the same
+  in the live journal). No checkpoint at or before 11 692 was left.
+- Corrected: each request checkpoints where its uncached part starts and 4 tokens before its
+  end. User-message starts only count for the last user message or past the min-step.
+- Corrected: the live journal's evictions at 15–18k are the later ones. The ones that mattered
+  were at 9644, 11 627 and 11 688, also in the live journal.
+- Added: `--checkpoint-min-step` thinning keeps the oldest checkpoint on purpose, but the cap
+  runs after it and evicts that one anyway. With short agent requests the cap, not thinning,
+  decides what survives.
+
+For #33: the checkpoint at the end of request 1 has to survive a whole turn. Here a turn of
+27 requests created 55 checkpoints. Settings to measure, by request 28's TTFT:
+- `--ctx-checkpoints 64` or 128: keeps all of turn 1 here, at 3 MiB per checkpoint in host
+  RAM (192 or 384 MiB). A long enough turn still evicts it.
+- `--checkpoint-min-step` 1024–2048: thinning should keep the held count under the cap. It
+  keeps the oldest checkpoint (9644, 2052 tokens before request 1's end), but not necessarily
+  11 688, so turn 2 might resume from 9644 rather than 11 688. Not measured yet.
+- Both together.
+
 **vs the Phase 0 baseline.** The live columns compare one recording with another, but
 generation lengths differ between live sessions. The replay columns are the like-for-like check.
 

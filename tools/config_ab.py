@@ -346,6 +346,10 @@ class SystemdService:
                              capture_output=True, text=True).stdout.strip()
         return int(out) if out.isdigit() and out != "0" else None
 
+    def journal(self, since):
+        return subprocess.run(["sudo", *journal_cmd(self.unit, since)], capture_output=True,
+                              text=True, errors="replace", check=True).stdout
+
     def server_url(self):
         env = self.read_env()
         return f"http://{env_value(env, 'LLAMA_HOST')}:{env_value(env, 'LLAMA_PORT')}"
@@ -362,6 +366,18 @@ class SystemdService:
             time.sleep(1)
         raise RuntimeError(f"{self.unit} not healthy after {self.health_timeout} s "
                            f"(see journalctl -u {self.unit})")
+
+
+def journal_cmd(unit, since):
+    """journalctl command for `unit`'s messages since the epoch time `since`
+    (whole seconds, so a line from that second is kept), without metadata."""
+    return ["journalctl", "-u", unit, "--since", f"@{int(since)}", "-o", "cat", "--no-pager"]
+
+
+def save_journal(service, since, path):
+    """Write the service's log since `since` to `path`. It holds prompt text
+    at verbose levels, so keep it under bench-results/ (not committed)."""
+    Path(path).write_text(service.journal(since))
 
 
 def find_gpu_meminfo():
@@ -468,6 +484,7 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
     print(f"== {name}: {args}" + "".join(f" {k}={v}" for k, v in env),
           file=sys.stderr, flush=True)
     service.write_env(config_env_text(original_env, args, env))
+    started = time.time()
     service.restart()  # also empties the prompt cache
     with MemSampler(devdir, service.main_pid) as mem:
         service.wait_healthy()
@@ -481,7 +498,9 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
             decode = summarize(replay_session(
                 server, recs[:a.decode_requests or None],
                 out_dir / f"decode-{name}.jsonl", None, "uncapped"))["decode_median"]
-    spill = is_spill(mem.spill_peak, mem.gtt_growth)
+    if a.journal:
+        save_journal(service, started, out_dir / f"journal-{name}.log")
+    spill =is_spill(mem.spill_peak, mem.gtt_growth)
     if mem.spill_peak is None:
         print(f"  {name}: no amdgpu fdinfo for the server process; spill not checked",
               file=sys.stderr, flush=True)
@@ -519,6 +538,10 @@ def main(argv=None):
                     help="also replay uncapped and report the decode rate (slow)")
     ap.add_argument("--decode-requests", type=int, default=0,
                     help="limit the uncapped pass to the first N requests (0 = all)")
+    ap.add_argument("--journal", action="store_true",
+                    help="save each config's service log to journal-NAME.log in --out "
+                         "(add -lv 4 to a config for checkpoint traces; "
+                         "see tools/checkpoint_log.py)")
     ap.add_argument("--health-timeout", type=float, default=300,
                     help="seconds a config may take to load before it counts as failed")
     ap.add_argument("--unit", default="llama-server")

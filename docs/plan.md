@@ -235,6 +235,9 @@ Each phase is gated on benchmarks. Reorder if the data says so.
    - Live session (2026-12-11), Phase 0 → Phase 1: warm-turn TTFT median 7.5 → 3.9 s, cold
      first turn 128.6 → 56.7 s, decode 4.56 → 4.60 tok/s. The first request of turn 2 re-prefilled
      the whole prompt (124 s), because the gpt-oss template drops earlier reasoning; see #23.
+     Reproduced in a replay (#32, `docs/bench/phase1.md`, "Root cause"): the prompt diverges at
+     token 11 692 (the end of request 1), and the 32-checkpoint cap had evicted every checkpoint
+     at or before it by request 20 of turn 1.
    - Summary posted on #2; #2 and #16 closed 2026-12-11. No step needed code. The follow-ups are linked from
      #3–#8 and #23.
 2. **Infrastructure**

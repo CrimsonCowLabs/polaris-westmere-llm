@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_config, env_value,
-                       failed_result, is_spill, parse_config, parse_fdinfo, render_table,
+                       failed_result, is_spill, journal_cmd, parse_config, save_journal, parse_fdinfo, render_table,
                        replay_session, restoring, spill_reasons, spilled_mib, summarize,
                        parse_config_env, with_env_line, with_env_value)
 from test_replay import fake_llama_server, record
@@ -427,6 +427,21 @@ class SpillVerdict(unittest.TestCase):
         self.assertEqual(spill_reasons(spilled=None, gtt_growth=700.0),
                          ["GTT grew 700 MiB during the replay (no fdinfo to tell why)"])
         self.assertEqual(spill_reasons(spilled=4.0, gtt_growth=None), [])
+
+
+class Journal(unittest.TestCase):
+    def test_reads_only_this_configs_lines_as_bare_messages(self):
+        self.assertEqual(journal_cmd("llama-server", 1765500000.7),
+                         ["journalctl", "-u", "llama-server", "--since", "@1765500000",
+                          "-o", "cat", "--no-pager"])
+
+    def test_saves_the_units_log_since_the_config_started(self):
+        svc = FakeService(ENV)
+        svc.journal = lambda since: f"log since {since}\n"
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "journal-a.log")
+            save_journal(svc, 1765500000, path)
+            self.assertEqual(path.read_text(), "log since 1765500000\n")
 
 
 class ReplayPass(unittest.TestCase):
