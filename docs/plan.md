@@ -263,6 +263,15 @@ Each phase is gated on benchmarks. Reorder if the data says so.
    - Test and bench harness, replay tool.
    - KL gate between two builds (#28): `tools/kl_gate.py --stock DIR --candidate DIR`,
      results in `docs/bench/phase2.md`.
+   - Patched build done (#27): `patches/llama.cpp/` (2 patches: a `GGML_CPU_PWL_KERNELS` CMake
+     option, default OFF, plus the hook in ggml-cpu's MXFP4 type trait) applied to a shared clone
+     of the submodule by `scripts/build-llama-patched.sh` → `build/llama-patched/`. The submodule
+     stays clean. It links `pwl_kernels.o`, prelinked from the staticlib so that Rust's
+     compiler_builtins can't replace libm's `fmaxf`/`roundf`/`sqrtf`. Westmere guard passes (122
+     binaries), and a startup log line names the kernel. Greedy output is token-identical to stock,
+     with perf showing every CPU MXFP4 dot product in the crate. Decode is within noise: llama-bench
+     tg64 4.50 ± 0.02 vs 4.55 ± 0.05, CPU-only tg32 2.77 ± 0.04 vs 2.74 ± 0.02. Patch layout and
+     the bump procedure are in the README, "Patch set".
 3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path, currently scalar.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
 5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.

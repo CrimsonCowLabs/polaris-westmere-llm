@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: polaris-westmere-llm <noreply@example.invalid>
+Date: Fri, 11 Dec 2026 20:05:24 -0800
+Subject: [PATCH 1/2] ggml-cpu: build option to link the pwl-kernels object
+
+GGML_CPU_PWL_KERNELS (OFF by default) adds pwl_kernels.o, named by
+GGML_CPU_PWL_KERNELS_OBJ, to the CPU backend and defines
+GGML_USE_CPU_PWL_KERNELS. Off, the build is stock.
+---
+ ggml/CMakeLists.txt              |  3 +++
+ ggml/src/ggml-cpu/CMakeLists.txt | 14 ++++++++++++++
+ 2 files changed, 17 insertions(+)
+
+diff --git a/ggml/CMakeLists.txt b/ggml/CMakeLists.txt
+index 199044080..15ef40696 100644
+--- a/ggml/CMakeLists.txt
++++ b/ggml/CMakeLists.txt
+@@ -151,6 +151,9 @@ message(DEBUG "INS_ENB             : ${INS_ENB}")
+ option(GGML_CPU_HBM          "ggml: use memkind for CPU HBM" OFF)
+ option(GGML_CPU_REPACK       "ggml: use runtime weight conversion of Q4_0 to Q4_X_X" ON)
+ option(GGML_CPU_KLEIDIAI     "ggml: use KleidiAI optimized kernels if applicable" OFF)
++option(GGML_CPU_PWL_KERNELS  "ggml: use the pwl-kernels (polaris-westmere-llm) Rust kernels" OFF)
++set(GGML_CPU_PWL_KERNELS_OBJ     "" CACHE FILEPATH "ggml: path to pwl_kernels.o")
++set(GGML_CPU_PWL_KERNELS_INCLUDE "" CACHE PATH     "ggml: directory holding pwl_kernels.h")
+ option(GGML_SSE42            "ggml: enable SSE 4.2"          ${INS_ENB})
+ option(GGML_AVX              "ggml: enable AVX"              ${INS_ENB})
+ option(GGML_AVX_VNNI         "ggml: enable AVX-VNNI"         OFF)
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 172789bd7..25e27b51d 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -714,6 +714,20 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+             )
+     endif()
+ 
++    if (GGML_CPU_PWL_KERNELS)
++        # polaris-westmere-llm: link the pwl-kernels object; ggml-cpu.c routes to its kernels.
++        if (NOT EXISTS "${GGML_CPU_PWL_KERNELS_OBJ}")
++            message(FATAL_ERROR "GGML_CPU_PWL_KERNELS: no object at GGML_CPU_PWL_KERNELS_OBJ=${GGML_CPU_PWL_KERNELS_OBJ}")
++        endif()
++        if (NOT EXISTS "${GGML_CPU_PWL_KERNELS_INCLUDE}/pwl_kernels.h")
++            message(FATAL_ERROR "GGML_CPU_PWL_KERNELS: no pwl_kernels.h in GGML_CPU_PWL_KERNELS_INCLUDE=${GGML_CPU_PWL_KERNELS_INCLUDE}")
++        endif()
++        message(STATUS "Using pwl-kernels: ${GGML_CPU_PWL_KERNELS_OBJ}")
++        target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_PWL_KERNELS)
++        target_include_directories(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_PWL_KERNELS_INCLUDE})
++        list(APPEND GGML_CPU_SOURCES ${GGML_CPU_PWL_KERNELS_OBJ})
++    endif()
++
+     message(STATUS "Adding CPU backend variant ${GGML_CPU_NAME}: ${ARCH_FLAGS} ${ARCH_DEFINITIONS}")
+     target_sources(${GGML_CPU_NAME} PRIVATE ${GGML_CPU_SOURCES})
+     target_compile_options(${GGML_CPU_NAME} PRIVATE ${ARCH_FLAGS})

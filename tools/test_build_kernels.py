@@ -34,10 +34,25 @@ grep -q AVX "$f" && printf '   4:\\tvaddps %%ymm0,%%ymm1,%%ymm2\\n'
 exit 0
 """
 STUB_NM = """#!/bin/sh
-for f; do case $f in -*) ;; *) grep -q EXPORT "$f" && echo "0000000000000000 T pwl_vec_dot_stub";; esac; done
+for f; do case $f in -*) ;; *)
+  grep -q EXPORT "$f" && echo "0000000000000000 T pwl_vec_dot_stub"
+  grep -q UNDEF "$f" && echo "                 U _RNvCs_std_panicking";; esac; done
 exit 0
 """
-STUBS = {"cargo": STUB_CARGO, "ar": STUB_AR, "objdump": STUB_OBJDUMP, "nm": STUB_NM}
+# `ld -r -o OUT ... LIB` prelinks: OUT holds $PRELINKED (default: a clean object).
+# `objcopy ... IN OUT` copies IN to OUT. Both log their arguments.
+STUB_LD = """#!/bin/sh
+echo "ld $*" >> "$CARGO_LOG"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+echo "${PRELINKED:-clean}" > "$out"
+"""
+STUB_OBJCOPY = """#!/bin/sh
+echo "objcopy $*" >> "$CARGO_LOG"
+for a; do in=$out; out=$a; done
+cp "$in" "$out"
+"""
+STUBS = {"cargo": STUB_CARGO, "ar": STUB_AR, "objdump": STUB_OBJDUMP, "nm": STUB_NM,
+         "ld": STUB_LD, "objcopy": STUB_OBJCOPY}
 
 CRATE = "pwl_kernels-1234.pwl_kernels.abcd-cgu.0.rcgu.o"
 STD = "std-5678.std.ef01-cgu.0.rcgu.o"
@@ -72,7 +87,39 @@ class BuildKernels(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Westmere-clean", r.stdout)
         self.assertIn("pwl_vec_dot_stub", r.stdout)
-        self.assertEqual(self.log.read_text().split(), ["build", "--release", "-p", "pwl-kernels"])
+        self.assertEqual(self.log.read_text().splitlines()[0], "build --release -p pwl-kernels")
+
+    def test_prelinks_the_exports_into_one_object_for_llama_cpp(self):
+        # llama.cpp links this object, not the archive: only what the exports need, and
+        # nothing global but the exports (so nothing from std can stand in for libm's).
+        r = self.run_script(**{CRATE: "EXPORT", STD: "clean"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        obj = self.repo / "target" / "release" / "pwl_kernels.o"
+        self.assertTrue(obj.exists())
+        lines = self.log.read_text().splitlines()
+        ld = next(l.split() for l in lines if l.startswith("ld "))
+        self.assertEqual(ld[1], "-r")
+        self.assertEqual(ld[ld.index("-u") + 1], "pwl_vec_dot_stub")
+        self.assertEqual(ld[-1], str(self.repo / "target" / "release" / "libpwl_kernels.a"))
+        objcopy = next(l.split() for l in lines if l.startswith("objcopy "))
+        self.assertIn("--keep-global-symbol=pwl_vec_dot_stub", objcopy)
+        self.assertEqual(objcopy[-1], str(obj))
+        self.assertIn("pwl_kernels.o", r.stdout)
+
+    def test_a_prelinked_object_that_needs_other_symbols_fails(self):
+        # e.g. a panic path pulling in std: the .so would still link, and fail at load time.
+        self.env["PRELINKED"] = "UNDEF"
+        r = self.run_script(**{CRATE: "EXPORT", STD: "clean"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("_RNvCs_std_panicking", r.stderr)
+        self.assertNotIn("Westmere-clean", r.stdout)
+
+    def test_avx_pulled_into_the_prelinked_object_fails(self):
+        self.env["PRELINKED"] = "AVX"
+        r = self.run_script(**{CRATE: "EXPORT", STD: "AVX"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("pwl_kernels.o", r.stderr)
+        self.assertNotIn("Westmere-clean", r.stdout)
 
     def test_avx_in_the_crate_fails(self):
         r = self.run_script(**{CRATE: "EXPORT+AVX"})

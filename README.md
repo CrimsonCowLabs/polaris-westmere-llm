@@ -22,6 +22,75 @@ The script builds Vulkan plus an SSE4.2-only CPU backend and fails if any binary
 instruction Westmere can't run. `scripts/build-llama-stock.sh <llama.cpp dir> [build dir]` builds
 another checkout instead (into `<dir>/build` by default).
 
+### Patched build
+
+The patched build is the same llama.cpp with the CPU backend's MXFP4 vec_dot taken from the Rust
+crate (see "Kernel crate" below). It builds on the Mac Pro, beside the stock one:
+
+```sh
+source ~/.cargo/env
+scripts/build-llama-patched.sh  # -> build/llama-patched/bin/llama-server
+```
+
+It runs `scripts/build-kernels.sh`, clones the submodule's checked-out commit into
+`build/llama-patched-src` (`git clone --shared`, so no objects are copied), applies the patch set
+there, and builds it with the stock flags plus `-DGGML_CPU_PWL_KERNELS=ON`. The submodule itself
+is never modified, so `build/llama-stock` and `tools/kl_gate.py`'s corpus stay stock. Each run
+resets the copy to the submodule's commit before patching, so a rerun or a bump starts clean.
+The guard scans every binary, as for stock, and also requires one of them (`libggml-cpu.so`) to
+define `pwl_vec_dot_mxfp4_q8_0`. `scripts/build-llama-patched.sh <build dir>` builds somewhere
+else.
+
+llama.cpp links `target/release/pwl_kernels.o`, not the staticlib. `build-kernels.sh` prelinks
+it (`ld -r -u <each export>`) so it holds the exports and only what they pull in, which today is
+the crate's own code and nothing from std, and makes every other symbol local. Linking
+`libpwl_kernels.a` directly would let compiler_builtins' weak `fmaxf`, `fminf`, `roundf` and
+`sqrtf` replace libm's inside `libggml-cpu.so`, even with `-lm` ahead of it on the link line.
+The guard scans the object whole, and fails if it leaves any symbol undefined (a panic path
+into std, say), which would otherwise link and only fail when the library loads.
+
+At startup the patched CPU backend logs, once, that its MXFP4 vec_dot is the crate's. It logs at
+warning level, so it shows at the default verbosity in every tool:
+
+```
+0.00.078.056 W ggml_cpu_init: MXFP4 vec_dot = pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)
+```
+
+The line is printed under the same `#ifdef` as the hook, so it says the build has the hook. That
+the kernel actually runs is shown by the build's symbol check, and by the perf profile that
+`bench/phase2/patched-vs-stock.sh` takes (`docs/bench/phase2.md`).
+
+### Patch set
+
+`patches/llama.cpp/NNNN-*.patch` are `git format-patch` files against the pinned commit, applied
+in name order with `git apply`:
+
+| Patch | What it does |
+|---|---|
+| `0001-ggml-cpu-build-option-...` | Build glue: the CMake option `GGML_CPU_PWL_KERNELS` (default OFF) plus `GGML_CPU_PWL_KERNELS_OBJ` / `_INCLUDE`. With the option ON, `ggml-cpu` adds `pwl_kernels.o` to its sources and defines `GGML_USE_CPU_PWL_KERNELS`. |
+| `0002-ggml-cpu-route-the-MXFP4-...` | The hook: under `GGML_USE_CPU_PWL_KERNELS`, the `GGML_TYPE_MXFP4` entry of ggml-cpu.c's type-traits table points `.vec_dot` at `pwl_vec_dot_mxfp4_q8_0`, and `ggml_cpu_init` logs it once. |
+
+With the option OFF the patched tree builds stock. Keep the patches minimal and gated, one
+concern per patch.
+
+**After a submodule bump** (or to change a patch), regenerate the set on the new commit:
+
+```sh
+git -C third_party/llama.cpp fetch origin && git -C third_party/llama.cpp checkout <new commit>
+rm -rf /tmp/llama-patches
+git clone --shared --no-checkout third_party/llama.cpp /tmp/llama-patches
+cd /tmp/llama-patches && git checkout --detach <new commit>
+git am -3 /path/to/repo/patches/llama.cpp/*.patch   # fix conflicts, `git am --continue`
+# edit and `git commit --amend` here to change a patch
+rm /path/to/repo/patches/llama.cpp/*.patch
+git format-patch --no-signature --zero-commit -o /path/to/repo/patches/llama.cpp <new commit>
+```
+
+Then rebuild both trees (`scripts/build-llama-stock.sh`, `scripts/build-llama-patched.sh`), and
+commit the submodule pointer and the refreshed patches together. `build-llama-patched.sh` fails
+before cmake runs if a patch doesn't apply, naming the patch. Rerun the benchmarks, as for any
+bump (`AGENTS.md`).
+
 ## Rust toolchain
 
 The kernel crate builds with stable Rust, and its tests and benchmarks have to run on the Westmere
@@ -37,7 +106,8 @@ rustc --version
 ## Kernel crate
 
 The Westmere kernels are a Rust crate, `kernels/` (`pwl-kernels`, no dependencies). It builds a
-staticlib, `libpwl_kernels.a`, which the llama.cpp patch set links. Each kernel is exported over
+staticlib, `libpwl_kernels.a`, and `scripts/build-kernels.sh` prelinks from it the object the
+llama.cpp patch set links, `pwl_kernels.o` (see "Patched build"). Each kernel is exported over
 the C ABI with the signature of the ggml-cpu slot it replaces (`kernels/include/pwl_kernels.h`):
 
 | Export | Replaces | Signature |
@@ -58,7 +128,7 @@ source ~/.cargo/env
 cargo build --release
 cargo test --release              # includes the differential tests
 cargo clippy --release --all-targets
-scripts/build-kernels.sh          # builds libpwl_kernels.a + Westmere guard over the crate's objects
+scripts/build-kernels.sh          # libpwl_kernels.a + pwl_kernels.o, Westmere guard over both
 ```
 
 `PWL_DIFFTEST_SEED=<u64> cargo test --release` reruns the differential tests on other random

@@ -62,3 +62,78 @@ q8_0 rows can be checked against Phase 1's KV table (`docs/bench/phase1.md`, "KV
   `reusing the stock reference logits` and made just the candidate pass (744–746 s each).
 - Cost: a gate run takes about 12.5 min with the reference cached, or 25 min without it,
   and the live service has to be stopped for that long.
+
+## Patched build: MXFP4 vec_dot from the Rust crate (#27)
+
+`scripts/build-llama-patched.sh` builds `build/llama-patched/` from the submodule plus
+`patches/llama.cpp/` (README, "Patched build" and "Patch set"). The CPU backend's MXFP4 vec_dot
+is `pwl_vec_dot_mxfp4_q8_0`, the scalar port from #26, so the build should behave exactly like
+stock: any difference would be a plumbing bug. `bench/phase2/patched-vs-stock.sh` runs the
+checks below. Stock is `build/llama-stock` from the same checkout.
+
+### Build (2026-12-11)
+
+- **From a fresh clone** of the branch (`git clone` + `git submodule update --init`), the
+  patches apply to the submodule at `0bc838c` and `build-llama-patched.sh` builds from scratch:
+  `OK: all 122 binaries are Westmere-clean; pwl_vec_dot_mxfp4_q8_0 in libggml-cpu.so.1.2.0;
+  llama.cpp 0bc838c75 + 2 patches`. `build-llama-stock.sh` still builds and passes its guard
+  (122 binaries), and the submodule and the outer repo are clean afterwards.
+- **Linking.** Linking `libpwl_kernels.a` itself pulled compiler_builtins' weak `fmaxf`,
+  `fminf`, `roundf` and `sqrtf` into `libggml-cpu.so` in place of libm's, even with `-lm` ahead
+  of the archive on the link line. So `build-kernels.sh` now prelinks `pwl_kernels.o`
+  (`ld -r -u pwl_vec_dot_mxfp4_q8_0`, every other symbol made local), and the patch links that.
+  It contains the crate's own code only: no std, nothing undefined. Against stock, the patched
+  `libggml-cpu.so` gains exactly two symbols (`pwl_vec_dot_mxfp4_q8_0` and the inner
+  `pwl_kernels::mxfp4::vec_dot_mxfp4_q8_0`) plus the log line's statics, its `ldd` list is
+  unchanged, and it is 4 KB smaller (1 078 304 vs 1 082 280 bytes). None of std's AVX2/FMA code lands in any binary, and the guard passes on all 122.
+
+### Runtime confirmation and greedy identity
+
+The patched build logs `W ggml_cpu_init: MXFP4 vec_dot = pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)`
+once at startup (llama-server, llama-completion and llama-bench all print it; stock prints
+nothing). Each build's llama-server answered one `/completion`: 48 tokens, `temperature 0`,
+`seed 42`, `-t 12 -C 0xfff --cpu-strict 1 --load-mode none -c 4096`. perf sampled the server
+during the request.
+
+| split | stock vs patched tokens | MXFP4 vec_dot in the perf profile (share of samples) |
+|---|---|---|
+| `-ngl 99 --n-cpu-moe 14` (service split) | identical, 48/48 | stock `ggml_vec_dot_mxfp4_q8_0` 81.0%; patched `pwl_kernels::mxfp4::vec_dot_mxfp4_q8_0` 81.6% + wrapper 0.07% |
+| `-dev none` (CPU only), 4 runs | identical, 48/48 each | stock 77.3–78.3%; patched 78.2–78.7% + wrapper 0.06% |
+
+In the patched profiles `ggml_vec_dot_mxfp4_q8_0` has no samples at all, so every MXFP4 dot
+product on the CPU ran through the crate.
+
+### llama-bench
+
+Service split and Phase 1 thread settings: `-ngl 99 -ncmoe 14 -t 12 -C 0xfff --cpu-strict 1
+-b 2048 -ub 2048 -lm none -p 4,128 -n 64 -r 5`, `GGML_OP_OFFLOAD_MIN_BATCH=4`, service stopped.
+Three rounds, interleaved stock, patched, stock, ... Each cell is the round's mean ± sd over 5
+reps, then the mean ± sd over all 15 reps.
+
+| test | stock (rounds) | patched (rounds) | stock, all 15 | patched, all 15 |
+|---|---|---|--:|--:|
+| pp4 | 7.75 / 7.75 / 7.87 | 7.76 / 7.74 / 7.79 | 7.79 ± 0.43 | 7.76 ± 0.44 |
+| pp128 | 72.60 / 72.87 / 72.84 | 72.81 / 72.88 / 72.90 | 72.77 ± 0.78 | 72.86 ± 0.93 |
+| tg64 | 4.56 ± 0.07 / 4.57 ± 0.06 / 4.53 ± 0.02 | 4.51 ± 0.01 / 4.49 ± 0.01 / 4.51 ± 0.03 | 4.55 ± 0.05 (4.44–4.62) | 4.50 ± 0.02 (4.47–4.53) |
+
+Prefill is the same: with `GGML_OP_OFFLOAD_MIN_BATCH=4`, every pp batch runs on the GPU. The
+patched tg64 came out 1.2% lower in all three rounds, but the patched range sits inside stock's
+4.44–4.62, and Phase 1 measured this setting at 4.48 ± 0.07 and 4.57 ± 0.03 on different runs.
+To isolate the kernel, a CPU-only check (`-dev none -ngl 0`, same threads, `-p 0 -n 32 -r 5`,
+three interleaved rounds, service up but idle with 0 decodes) shows no gap, and the patched build
+is, if anything, faster:
+
+| tg32, CPU only | rounds | all 15 |
+|---|---|--:|
+| stock | 2.75 / 2.75 / 2.73 | 2.743 ± 0.022 |
+| patched | 2.74 / 2.82 / 2.75 | 2.768 ± 0.039 |
+
+The single 48-token llama-server requests above lean the same way as the GPU llama-bench rows:
+stock 2.77–2.80 vs patched 2.76–2.77 tok/s CPU-only (4 runs each), and 4.33 vs 4.28 tok/s with
+the service split (1 run), all within the llama-bench spread. Both builds compile the kernel to an
+unrolled scalar loop, gcc -O3 for ggml and rustc for the crate, with no SIMD in either (254 vs
+284 instructions). **Decode matches stock within run-to-run noise.**
+
+Outage for the GPU runs: 20:34:54–20:44:53 (10 min). The service came back on
+`~/src/llama.cpp/build/bin/llama-server`, `/health` answered `ok`, and `/etc/default/llama-server`
+was byte-identical to its backup.

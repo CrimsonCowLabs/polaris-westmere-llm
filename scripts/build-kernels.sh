@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Build the kernel crate (kernels/) into the static library the llama.cpp patch
-# set links, then run the Westmere guard over the crate's own object code.
+# Build the kernel crate (kernels/) into a static library, prelink the object
+# the llama.cpp patch set links from it, and run the Westmere guard over the
+# crate's own object code and over that object.
 #
 #   scripts/build-kernels.sh    # -> target/release/libpwl_kernels.a
+#                               #    target/release/pwl_kernels.o (what llama.cpp links)
 #
 # The staticlib also bundles Rust's std, which carries CPUID-dispatched AVX2/FMA
 # paths (memchr, compiler_builtins' fma) that never run on Westmere. So the guard
 # scans the archive members compiled from this crate (pwl_kernels-*), not std's.
-# A llama.cpp binary that links the library is scanned whole by
-# build-llama-stock.sh's guard.
+# llama.cpp links pwl_kernels.o, and its binaries are scanned whole by
+# build-llama-patched.sh's guard.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=lib/westmere-scan.sh
@@ -38,4 +40,24 @@ done
 exports=$(nm --defined-only "${members[@]/#/$tmp/}" 2>/dev/null | awk '$2 == "T" && $3 ~ /^pwl_/ { print $3 }' | sort -u)
 if [[ -z $exports ]]; then echo "ERROR: no pwl_* exports in the crate objects of $lib" >&2; fail=1; fi
 [[ $fail == 0 ]] || exit 1
-echo "OK: ${#members[@]} crate objects in $(basename "$lib") are Westmere-clean; exports: $(echo $exports)"
+
+# What llama.cpp links: the exports plus only what they pull in from the archive,
+# prelinked into one object, with every symbol but the exports made local.
+# Linking the archive itself would let compiler_builtins' weak fmaxf, roundf,
+# sqrtf, ... stand in for libm's in libggml-cpu.so.
+obj=$target/release/pwl_kernels.o
+undef=() keep=()
+for e in $exports; do undef+=(-u "$e"); keep+=("--keep-global-symbol=$e"); done
+ld -r -o "$tmp/prelinked.o" "${undef[@]}" "$lib"
+objcopy "${keep[@]}" "$tmp/prelinked.o" "$obj"
+n=$(westmere_scan "$obj")
+if [[ "$n" != 0 ]]; then echo "ERROR: $(basename "$obj"): $n non-Westmere instructions" >&2; exit 1; fi
+# It must be self-contained. Anything left undefined (a panic path into std, say)
+# would still link into libggml-cpu.so and only fail when the library loads.
+undefined=$(nm -u "$obj" | awk '{ print $NF }')
+if [[ -n $undefined ]]; then
+  echo "ERROR: $(basename "$obj") needs symbols from outside the crate: $(echo $undefined)" >&2
+  exit 1
+fi
+echo "OK: ${#members[@]} crate objects in $(basename "$lib") and $(basename "$obj") are Westmere-clean;" \
+  "exports: $(echo $exports)"

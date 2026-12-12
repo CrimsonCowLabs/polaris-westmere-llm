@@ -1,5 +1,5 @@
-# Westmere instruction guard, shared by scripts/build-llama-stock.sh and
-# scripts/build-kernels.sh. Source it; it defines westmere_scan.
+# Westmere instruction guard, shared by the llama.cpp builds (lib/llama-westmere.sh)
+# and scripts/build-kernels.sh. Source it; it defines westmere_scan.
 #
 # Westmere has SSE4.2/SSSE3 only: no AVX/AVX2/FMA/F16C, and no BMI1/BMI2.
 #
