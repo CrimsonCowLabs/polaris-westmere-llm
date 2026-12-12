@@ -118,22 +118,35 @@ class Builds(unittest.TestCase):
 
 
 class Corpus(unittest.TestCase):
+    def make_repo(self, d, files):
+        for name, text in files.items():
+            Path(d, name).parent.mkdir(parents=True, exist_ok=True)
+            Path(d, name).write_text(text)
+        git = ["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t",
+               "-c", "commit.gpgsign=false"]
+        subprocess.run(["git", "init", "-q", d], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "c"], check=True)
+
     def test_is_llama_cpp_src_cpp_and_h_in_git_ls_files_order(self):
         with tempfile.TemporaryDirectory() as d:
-            files = {"src/b.cpp": "B", "src/a.h": "A", "src/models/m.cpp": "M",
-                     "src/x.py": "X", "README.md": "R"}
-            for name, text in files.items():
-                Path(d, name).parent.mkdir(parents=True, exist_ok=True)
-                Path(d, name).write_text(text)
-            subprocess.run(["git", "init", "-q", d], check=True)
-            subprocess.run(["git", "-C", d, "add", "."], check=True)
+            self.make_repo(d, {"src/b.cpp": "B", "src/a.h": "A", "src/models/m.cpp": "M",
+                               "src/x.py": "X", "README.md": "R"})
             self.assertEqual(build_corpus(d), b"ABM")
 
+    def test_is_the_committed_source_not_a_patched_working_tree(self):
+        # a Phase 2 patch on the submodule must not change the gate corpus
+        with tempfile.TemporaryDirectory() as d:
+            self.make_repo(d, {"src/a.cpp": "A\n", "src/b.h": "B\n"})
+            Path(d, "src/a.cpp").write_text("patched\n")
+            Path(d, "src/new.cpp").write_text("new\n")
+            self.assertEqual(build_corpus(d), b"A\nB\n")
 
-def fake_perplexity(build, commit, kld="0.000000", top="100.000"):
+def fake_perplexity(build, commit, kld="0.000000", top="100.000", fail=False):
     """A llama-perplexity stand-in: --version, a reference run that writes the
-    logits file, and a --kl-divergence run that prints a summary. Every call is
-    logged to <build>/calls."""
+    logits file (or, with fail, part of it and then exits 1), and a
+    --kl-divergence run that prints a summary. Every call is logged to
+    <build>/calls."""
     exe = Path(build, "bin", "llama-perplexity")
     exe.parent.mkdir(parents=True)
     log = LOG.replace("0.002345 ±", f"{kld} ±").replace("98.123 ±", f"{top} ±")
@@ -147,6 +160,7 @@ elif "--kl-divergence" in a:
     print({log!r})
 else:
     open(a[a.index("--kl-divergence-base") + 1], "w").write("logits")
+    sys.exit({int(fail)})
 """)
     exe.chmod(0o755)
     return Path(build)
@@ -178,7 +192,7 @@ class Gate(unittest.TestCase):
 
     def reference_runs(self, build):
         return [c for c in self.calls(build)
-                if "--kl-divergence-base" in c and "--kl-divergence " not in c + " "]
+                if "--kl-divergence-base" in c.split() and "--kl-divergence" not in c.split()]
 
     def test_stock_vs_stock_passes(self):
         stock = fake_perplexity(Path(self.dir.name, "stock"), "0bc838c75")
@@ -221,13 +235,12 @@ class Gate(unittest.TestCase):
         self.assertTrue(Path(self.out, "q8_0.log").is_file())
 
     def test_a_failed_reference_run_is_an_error_and_leaves_no_cache(self):
-        stock = fake_perplexity(Path(self.dir.name, "stock"), "0bc838c75")
-        exe = Path(stock, "bin", "llama-perplexity")
-        exe.write_text(exe.read_text().replace('.write("logits")', '.write("lo"); sys.exit(1)'))
+        stock = fake_perplexity(Path(self.dir.name, "stock"), "0bc838c75", fail=True)
         code, _, err = self.gate(stock, stock)
         self.assertEqual(code, 2)
         self.assertIn("base.log", err)
         self.assertFalse(list(self.cache.rglob("ref.kld")))
+        self.assertTrue(list(self.cache.rglob("ref.kld.*.tmp")))  # the partial logits
         code, _, _ = self.gate(stock, stock)  # and the next run tries again
         self.assertEqual(len(self.reference_runs(stock)), 2)
 

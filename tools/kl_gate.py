@@ -46,14 +46,22 @@ DEFAULT_ARGS = ["-c", "8192", "--chunks", "10", "-b", "2048", "-ub", "512", "-ng
                 "--load-mode", "none"]
 
 
-def report(name, r, gate=GATE):
+def report(name, r):
     """The KL report for one candidate and the exit code: 0 pass, 1 fail."""
-    fails = gate_failures(r, gate)
-    limits = (f"mean KLD ≤ {gate['kld_mean_max']}, same top p ≥ {gate['top_p_same_min']}%, "
-              f"PPL ratio ≤ {gate['ppl_ratio_max']}")
+    fails = gate_failures(r)
+    limits = (f"mean KLD ≤ {GATE['kld_mean_max']}, same top p ≥ {GATE['top_p_same_min']}%, "
+              f"PPL ratio ≤ {GATE['ppl_ratio_max']}")
     text = "\n".join([render_header("candidate vs stock"), render_row(name, r), "",
                       f"KL gate: {'FAIL' if fails else 'PASS'} ({limits})"])
     return text, 1 if fails else 0
+
+
+def model_identity(model):
+    """The model file by resolved path, size and mtime (hashing 12 GB on every
+    run would cost more than the gate run itself)."""
+    model = Path(model).resolve()
+    st = model.stat()
+    return [str(model), st.st_size, st.st_mtime_ns]
 
 
 def cache_key(model, stock_commit, corpus_sha256, args):
@@ -61,15 +69,13 @@ def cache_key(model, stock_commit, corpus_sha256, args):
 
     The reference depends on the model, the stock build, the corpus and the
     llama-perplexity args both sides share; any change to them is a new key.
-    The model is identified by its resolved path, size and mtime (hashing
-    12 GB on every run would cost more than the gate run itself).
+    The stock build is identified by its commit alone, so a rebuild of the
+    same commit (e.g. after a `make clean`) reuses the reference.
     """
-    model = Path(model).resolve()
-    st = model.stat()
-    ident = {"model": [str(model), st.st_size, st.st_mtime_ns], "stock_commit": stock_commit,
+    ident = {"model": model_identity(model), "stock_commit": stock_commit,
              "corpus_sha256": corpus_sha256, "args": list(args)}
     digest = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:12]
-    return f"{model.stem}-{stock_commit}-{digest}"
+    return f"{Path(model).resolve().stem}-{stock_commit}-{digest}"
 
 
 def base_cmd(binary, model, corpus, ref, args):
@@ -102,11 +108,23 @@ def resolve_perplexity(path):
 
 
 def build_corpus(src):
-    """The gate corpus: llama.cpp's src/*.cpp and src/*.h (src/models/ too),
-    concatenated in `git ls-files` order. 5 253 279 bytes at 0bc838c."""
-    names = subprocess.run(["git", "-C", str(src), "ls-files", "-z", "src/*.cpp", "src/*.h"],
+    """The gate corpus: llama.cpp's src/*.cpp and src/*.h (src/models/ too) as
+    committed at HEAD, concatenated in `git ls-files` order; 5 253 279 bytes
+    at 0bc838c. Committed, so a patch on the submodule's working tree doesn't
+    change the corpus."""
+    git = ["git", "-C", str(src)]
+    names = subprocess.run([*git, "ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "src"],
                            check=True, capture_output=True).stdout.split(b"\0")
-    return b"".join(Path(src, n.decode()).read_bytes() for n in names if n)
+    names = [n for n in names if n.endswith((b".cpp", b".h"))]
+    blobs = subprocess.run([*git, "cat-file", "--batch"], check=True, capture_output=True,
+                           input=b"".join(b"HEAD:" + n + b"\n" for n in names)).stdout
+    out, pos = [], 0
+    for _ in names:  # "<sha> blob <size>\n<content>\n" per file
+        eol = blobs.index(b"\n", pos)
+        size = int(blobs[pos:eol].split()[2])
+        out.append(blobs[eol + 1:eol + 1 + size])
+        pos = eol + 1 + size + 1
+    return b"".join(out)
 
 
 def _corpus(args):
@@ -144,13 +162,11 @@ def reference(stock, model, corpus, corpus_sha, shared, cache):
         return ref
     ref_dir.mkdir(parents=True, exist_ok=True)
     print(f"making the stock reference logits in {ref_dir} (stock {commit})", file=sys.stderr)
-    tmp = ref_dir / "ref.kld.tmp"
+    tmp = ref_dir / f"ref.kld.{os.getpid()}.tmp"
     _run(base_cmd(stock, model, corpus, tmp, shared), ref_dir / "base.log")
-    m = Path(model).resolve()
     (ref_dir / "key.json").write_text(json.dumps(
-        {"model": str(m), "model_size": m.stat().st_size, "model_mtime_ns": m.stat().st_mtime_ns,
-         "stock": str(stock), "stock_commit": commit, "corpus": str(corpus),
-         "corpus_sha256": corpus_sha, "args": shared}, indent=2) + "\n")
+        {"model": model_identity(model), "stock": str(stock), "stock_commit": commit,
+         "corpus": str(corpus), "corpus_sha256": corpus_sha, "args": shared}, indent=2) + "\n")
     os.replace(tmp, ref)  # last, so a run that died leaves no reference behind
     return ref
 
