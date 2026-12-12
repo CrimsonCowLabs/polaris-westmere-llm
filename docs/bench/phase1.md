@@ -625,18 +625,85 @@ Phase 0:
 - two turns: "add `--max-records` with a test", then "update the docstring and rerun the tests";
 - through `tools/recproxy.py` to the service running the combined config.
 
-> **PLACEHOLDER: live per-turn table.** Paste the output of `python3 tools/session_report.py
-> bench-results/sessions/phase1-live.jsonl` here: the table and its summary lines.
+Recorded 2026-12-11 with OpenCode 1.19.6 on the MacBook, through `tools/recproxy.py` on the host,
+to the service running the combined config. Turn 1 is requests 1–27 and turn 2 is 28–31. All 31
+requests completed: no client aborts, upstream failures or HTTP errors. The fdinfo gap after the
+session was 0 MiB.
+
+`python3 tools/session_report.py bench-results/sessions/phase1-live.jsonl`:
+
+| # | TTFT s | cached | new prompt | prefill t/s | gen tok | decode t/s |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 56.7 | 0 | 11692 | 209 | 43 | 4.60 |
+| 2 | 2.9 | 11714 | 39 | 18 | 40 | 4.51 |
+| 3 | 3.2 | 11772 | 75 | 31 | 49 | 4.53 |
+| 4 | 12.5 | 11858 | 1813 | 155 | 50 | 4.61 |
+| 5 | 18.0 | 13683 | 2352 | 136 | 820 | 4.61 |
+| 6 | 3.4 | 16783 | 88 | 34 | 75 | 4.61 |
+| 7 | 6.3 | 16910 | 523 | 95 | 81 | 4.61 |
+| 8 | 3.4 | 17452 | 78 | 30 | 102 | 4.59 |
+| 9 | 3.7 | 17596 | 107 | 37 | 52 | 4.57 |
+| 10 | 5.8 | 17717 | 456 | 91 | 172 | 4.60 |
+| 11 | 3.5 | 18268 | 93 | 34 | 141 | 4.61 |
+| 12 | 3.9 | 18386 | 136 | 44 | 92 | 4.61 |
+| 13 | 5.0 | 18577 | 312 | 74 | 113 | 4.61 |
+| 14 | 3.9 | 18909 | 113 | 37 | 154 | 4.61 |
+| 15 | 3.6 | 19092 | 100 | 36 | 158 | 4.60 |
+| 16 | 3.6 | 19292 | 82 | 29 | 628 | 4.61 |
+| 17 | 6.8 | 19455 | 566 | 94 | 119 | 4.62 |
+| 18 | 9.1 | 20104 | 882 | 107 | 177 | 4.60 |
+| 19 | 3.4 | 21112 | 67 | 26 | 122 | 4.60 |
+| 20 | 3.8 | 21237 | 99 | 33 | 91 | 4.58 |
+| 21 | 3.9 | 21368 | 101 | 33 | 131 | 4.61 |
+| 22 | 4.9 | 21564 | 257 | 63 | 313 | 4.60 |
+| 23 | 3.8 | 22045 | 108 | 36 | 1227 | 4.60 |
+| 24 | 8.5 | 23340 | 722 | 95 | 56 | 4.60 |
+| 25 | 5.3 | 24082 | 287 | 65 | 152 | 4.60 |
+| 26 | 3.6 | 24466 | 74 | 27 | 45 | 4.60 |
+| 27 | 3.5 | 24555 | 67 | 25 | 56 | 4.60 |
+| 28 | 123.7 | 0 | 21374 | 176 | 74 | 4.57 |
+| 29 | 6.5 | 21408 | 481 | 84 | 564 | 4.60 |
+| 30 | 5.6 | 22127 | 344 | 73 | 42 | 4.56 |
+| 31 | 3.5 | 22480 | 67 | 26 | 36 | 4.58 |
+
+```text
+requests 31 · TTFT median 3.9 s, max 123.7 s, total 335 s · decode median 4.60 tok/s
+warm turns 29: TTFT median 3.9 s, total 154.6 s · new tokens median 108 · prefill median 37.1 t/s
+first turn #1: TTFT 56.7 s, prefill 55.9 s, wait 0.8 s (+1%)
+history rewrites: none
+```
+
+**Turn 2 re-prefills the whole prompt (#23).** Request 28, the first of turn 2, reused 0 cached
+tokens. It re-prefilled 21 374 tokens in 123.7 s, 37% of the session's total TTFT.
+- OpenCode resent the history unchanged: request 27's messages are a prefix of request 28's.
+- The gpt-oss chat template stops rendering an earlier tool call's reasoning once a final answer
+  follows it, and turn 1 ended with one. The rendered prompt therefore changes from turn 1's
+  first assistant message (about 11.7k tokens) onward and shrinks from about 24.6k to 21.4k
+  tokens.
+- llama-server had no checkpoint it could reuse.
+
+Phase 0's recording didn't show this, because its turn 1 had not ended with a final answer when
+turn 2 began. Any multi-turn session will pay it, once per user turn after a finished turn. #23
+tracks the checkpoint and template options.
 
 **vs the Phase 0 baseline.** The live columns compare one recording with another, but
 generation lengths differ between live sessions. The replay columns are the like-for-like check.
 
 | Metric | Phase 0 live | Phase 1 live | Phase 0 config, replay | Phase 1 config, replay |
 |---|--:|--:|--:|--:|
-| TTFT median, all requests | 8.5 s | _TBD_ | 10.6 s | 7.4 s |
-| warm-turn TTFT median (`warm turns`, `cache_n > 0`) | 7.5 s | _TBD_ | 9.6 s | 6.9 s |
-| cold first agent turn | 128.6 s | _TBD_ | 67.0 s | 56.1 s |
-| decode median | 4.56 tok/s | _TBD_ | 4.27 tok/s | 4.65 tok/s |
+| TTFT median, all requests | 8.5 s | 3.9 s | 10.6 s | 7.4 s |
+| warm-turn TTFT median (`warm turns`, `cache_n > 0`) | 7.5 s | 3.9 s | 9.6 s | 6.9 s |
+| cold first agent turn | 128.6 s | 56.7 s | 67.0 s | 56.1 s |
+| decode median | 4.56 tok/s | 4.60 tok/s | 4.27 tok/s | 4.65 tok/s |
+
+- **Live, Phase 0 → Phase 1:**
+  - the warm-turn median halves (7.5 → 3.9 s);
+  - the cold first turn falls from 128.6 to 56.7 s, and the 62.6 s Phase 0 spent queued behind
+    the title request is gone (#10);
+  - decode is flat.
+- **Total TTFT isn't comparable** (291 s over 20 requests in Phase 0, 335 s over 31 in Phase 1).
+  The model took 27 requests to finish turn 1 this time, and 124 s of the 335 s is the turn-2
+  re-prefill (#23).
 
 - The Phase 0 figure #16 quotes ("warm-turn TTFT median 8.5 s") is the median over all requests
   with a TTFT, including the title request. `session_report.py`'s `warm turns` line (requests
@@ -661,7 +728,7 @@ Phase 1 needed no code. The findings that will need code, and where they are lin
 
 ### Draft summary for #2 (post after the live session)
 
-Fill in the `_TBD_` values from the live session, then post this on #2.
+Filled in from the live session. Post this on #2.
 
 ```markdown
 ## Phase 1 results: configuration only, no code
@@ -681,10 +748,13 @@ Full write-up: `docs/bench/phase1.md` ("Phase 1 roll-up (#16)"). Decisions: `doc
 
 | | Phase 0 | Phase 1 |
 |---|--:|--:|
-| TTFT median, all requests | 8.5 s | _TBD_ |
-| warm-turn TTFT median | 7.5 s | _TBD_ |
-| cold first turn | 128.6 s | _TBD_ |
-| decode median | 4.56 tok/s | _TBD_ |
+| TTFT median, all requests | 8.5 s | 3.9 s |
+| warm-turn TTFT median | 7.5 s | 3.9 s |
+| cold first turn | 128.6 s | 56.7 s |
+| decode median | 4.56 tok/s | 4.60 tok/s |
+
+Open: the first request of each later user turn re-prefills the whole prompt (124 s here) because
+the gpt-oss template drops earlier reasoning. Tracked in #23.
 
 **Replay A/B** (`tools/config_ab.py`, Phase 0 service config vs Phase 1):
 

@@ -216,7 +216,7 @@ Each phase is gated on benchmarks. Reorder if the data says so.
    - Record an OpenCode session; baseline TTFT and tok/s.
    - Compare with/without `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`, and `--swa-full` vs checkpoints.
    - Optional: model bake-off.
-1. **Configuration wins only.** Done except for the live session: the config is
+1. **Configuration wins only.** Done, live session included: the config is
    chosen and A/B'd. Rolled up in #16 (`docs/bench/phase1.md`, "Phase 1 roll-up").
    - Prompt cache, `--cache-ram`.
    - `--n-cpu-moe` split, `-t 12`, `--numa distribute`.
@@ -225,8 +225,11 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      the Phase 0 session it cuts session TTFT 252 → 201 s (−20%), the warm-turn median
      9.6 → 6.9 s and the cold turn 67 → 56 s, and decode holds at ~4.6 tok/s. The compaction
      session gives −21%.
-   - Remaining: the live OpenCode session (`docs/bench/phase1-live.md`), then the summary on
-     #2. No step needed code. The follow-ups are linked from #3–#8.
+   - Live session (2026-12-11), Phase 0 → Phase 1: warm-turn TTFT median 7.5 → 3.9 s, cold
+     first turn 128.6 → 56.7 s, decode 4.56 → 4.60 tok/s. The first request of turn 2 re-prefilled
+     the whole prompt (124 s), because the gpt-oss template drops earlier reasoning; see #23.
+   - Remaining: post the summary on #2. No step needed code. The follow-ups are linked from
+     #3–#8 and #23.
 2. **Infrastructure**
    - Rust crate, C ABI, submodule and patch hooks.
    - Test and bench harness, replay tool.
