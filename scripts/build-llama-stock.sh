@@ -44,12 +44,15 @@ scan() {
       if (m ~ /^v/ || m ~ /^(andn|bextr|blsi|blsmsk|blsr|bzhi|mulx|pdep|pext|rorx|sarx|shlx|shrx|lzcnt)$/ || $2 ~ /%[yz]mm/) n++ }
     END { print n + 0 }'
 }
-fail=0
+fail=0 scanned=0
 for f in "$BUILD"/bin/*; do
   [[ -f "$f" && ! -L "$f" ]] || continue
   file -b "$f" | grep -q '^ELF' || continue
+  scanned=$((scanned + 1))
   n=$(scan "$f")
   if [[ "$n" != 0 ]]; then echo "ERROR: $(basename "$f"): $n non-Westmere instructions" >&2; fail=1; fi
 done
+# A guard that scanned nothing proves nothing.
+if [[ $scanned == 0 ]]; then echo "ERROR: no binaries to check in $BUILD/bin" >&2; fail=1; fi
 [[ $fail == 0 ]] || exit 1
-echo "OK: all binaries are Westmere-clean; llama.cpp $(git -C "$SRC" rev-parse --short HEAD)"
+echo "OK: all $scanned binaries are Westmere-clean; llama.cpp $(git -C "$SRC" rev-parse --short HEAD)"

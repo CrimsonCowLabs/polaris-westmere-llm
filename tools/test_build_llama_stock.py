@@ -1,9 +1,3 @@
-"""scripts/build-llama-stock.sh: which llama.cpp tree it builds, and where.
-
-The script runs from a throwaway copy of the repo layout with a stub `cmake`
-on PATH that records its arguments, so no compiler is involved.
-"""
-
 import os
 import shutil
 import subprocess
@@ -13,12 +7,20 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "build-llama-stock.sh"
 
+# Records its arguments; `cmake --build DIR` leaves one fake binary in DIR/bin
+# unless NO_BINARIES is set. `file` and `objdump` stubs call it a clean ELF.
 STUB_CMAKE = """#!/bin/sh
 echo "$*" >> "$CMAKE_LOG"
+if [ "$1" = --build ] && [ -z "$NO_BINARIES" ]; then
+  mkdir -p "$2/bin" && echo stub > "$2/bin/llama-server"
+fi
 """
+STUBS = {"cmake": STUB_CMAKE, "nproc": "#!/bin/sh\necho 4\n",
+         "file": "#!/bin/sh\necho 'ELF 64-bit LSB pie executable'\n",
+         "objdump": "#!/bin/sh\nexit 0\n"}
 
 
-def git_tree(path):
+def fake_llama_checkout(path):
     """A minimal llama.cpp stand-in: a git repo with a CMakeLists.txt."""
     path.mkdir(parents=True, exist_ok=True)
     (path / "CMakeLists.txt").write_text("project(stub)\n")
@@ -31,14 +33,15 @@ def git_tree(path):
 
 class BuildLlamaStock(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.tmp)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
         self.repo = self.tmp / "repo"
         (self.repo / "scripts").mkdir(parents=True)
         shutil.copy(SCRIPT, self.repo / "scripts" / SCRIPT.name)
         stubs = self.tmp / "stubs"
         stubs.mkdir()
-        for name, body in (("cmake", STUB_CMAKE), ("nproc", "#!/bin/sh\necho 4\n")):
+        for name, body in STUBS.items():
             (stubs / name).write_text(body)
             (stubs / name).chmod(0o755)
         self.log = self.tmp / "cmake.log"
@@ -57,7 +60,7 @@ class BuildLlamaStock(unittest.TestCase):
         return words[words.index("-S") + 1], words[words.index("-B") + 1]
 
     def test_builds_the_submodule_into_the_repo_build_dir_by_default(self):
-        git_tree(self.repo / "third_party" / "llama.cpp")
+        fake_llama_checkout(self.repo / "third_party" / "llama.cpp")
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.configure_dirs(),
@@ -65,16 +68,19 @@ class BuildLlamaStock(unittest.TestCase):
                           str(self.repo / "build" / "llama-stock")))
         self.assertIn("Westmere-clean", r.stdout)
 
-    def test_a_named_tree_still_builds_into_its_own_build_dir(self):
+    def elsewhere(self):
         src = self.tmp / "elsewhere" / "llama.cpp"
-        git_tree(src)
+        fake_llama_checkout(src)
+        return src
+
+    def test_a_named_tree_still_builds_into_its_own_build_dir(self):
+        src = self.elsewhere()
         r = self.run_script(str(src))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.configure_dirs(), (str(src), str(src / "build")))
 
     def test_a_named_build_dir_overrides_the_default(self):
-        src = self.tmp / "elsewhere" / "llama.cpp"
-        git_tree(src)
+        src = self.elsewhere()
         r = self.run_script(str(src), str(self.tmp / "out"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.configure_dirs(), (str(src), str(self.tmp / "out")))
@@ -85,6 +91,13 @@ class BuildLlamaStock(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("git submodule update --init", r.stderr)
         self.assertEqual(self.cmake_calls(), [])
+
+    def test_a_build_with_no_binaries_fails_the_guard(self):
+        fake_llama_checkout(self.repo / "third_party" / "llama.cpp")
+        self.env["NO_BINARIES"] = "1"
+        r = self.run_script()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("Westmere-clean", r.stdout)
 
 
 if __name__ == "__main__":
