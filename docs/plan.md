@@ -165,6 +165,11 @@ Mac's own startup menu is invisible.
     q8_0 KV fails both versions.
   - wikitext-2 isn't the gate corpus: gpt-oss scores PPL ~1500 on it at 4k context, and
     even the control's top-1 agreement is only 96%.
+- KL gate for kernel changes (#28; `tools/kl_gate.py`, `docs/bench/phase2.md`): the same
+  corpus, context, chunks, flags and thresholds as the configuration gate above, with the
+  candidate *build* scored against the stock build's logits instead of a config against f16
+  KV. One command, exit 1 on FAIL. The stock reference is cached by model, stock commit,
+  corpus and args. Stock vs stock gives KLD 0; stock with q8_0 KV fails it, matching Phase 1.
 - Phase 1 roll-up (#16, `docs/bench/phase1.md`): **the service config is
   `deploy/llama-server.env.example` as it stands**, i.e. #10–#15 combined. No setting
   interferes with another:
@@ -205,6 +210,7 @@ Mac's own startup menu is invisible.
 ## Roadmap
 
 Phase 0 results: `docs/bench/phase0.md` in the project repo. Phase 1: `docs/bench/phase1.md`.
+Phase 2: `docs/bench/phase2.md`.
 
 Each phase is gated on benchmarks. Reorder if the data says so.
 
@@ -246,6 +252,8 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      greedy, so reply lengths differ between runs, and per-request rates overlap (4.37–4.66 vs
      4.30–4.65), so the 4.40 is noise. The live service still runs `~/src/llama.cpp`.
    - Test and bench harness, replay tool.
+   - KL gate between two builds (#28): `tools/kl_gate.py --stock DIR --candidate DIR`,
+     results in `docs/bench/phase2.md`.
 3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path, currently scalar.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
 5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.
