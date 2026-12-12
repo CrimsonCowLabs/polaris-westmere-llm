@@ -4,6 +4,13 @@ Reads llama-server log lines (e.g. `journalctl -u llama-server -o cat`, or
 the journal config_ab.py saves with --journal) and lists, per request, the
 checkpoints it created, removed and restored, with their token positions.
 Only numbers come out, never prompt text.
+
+It assumes one slot (`--parallel 1`, as the service runs): every line after a
+request starts is that request's, and some (get_reuse()'s) carry no task id.
+A checkpoint is identified by its n_tokens. Start the log at a server start:
+removals of checkpoints created before the log begins are ignored.
+
+    python3 tools/checkpoint_log.py bench-results/config-ab/journal-NAME.log
 """
 
 import argparse
@@ -112,7 +119,7 @@ def divergence(req, n_swa=N_SWA):
     return None if t is None else t + n_swa - 2
 
 
-def _tokens(ckpts, fmt="{n_tokens}"):
+def _join(ckpts, fmt="{n_tokens}"):
     return ", ".join(fmt.format(**c) for c in ckpts) or "–"
 
 
@@ -123,20 +130,16 @@ def render(reqs, n_swa=N_SWA):
     divergence point and when each was dropped."""
     out = ["| # | task | cached | created (n_tokens) | removed (n_tokens, why) | held after |",
            "|--:|--:|--:|---|---|---|"]
-    held = {}
+    life = lifecycle(reqs)
     for r in reqs:
-        for kind, c in r["events"]:
-            if kind == "created":
-                held[c["n_tokens"]] = c
-            else:
-                held.pop(c["n_tokens"], None)
+        held = [c["n_tokens"] for c in life
+                if c["created"] <= r["n"] and (c["removed"] is None or c["removed"] > r["n"])]
         cached = "–" if r["cached"] is None else str(r["cached"])
         if r["full_reprocess"]:
             cached += " (full re-prefill)"
         span = (f"{len(held)}: {min(held)}–{max(held)}" if held else "0")
-        out.append(f"| {r['n']} | {r['task']} | {cached} | {_tokens(r['created'])} "
-                   f"| {_tokens(r['removed'], '{n_tokens} {how}')} | {span} |")
-    life = lifecycle(reqs)
+        out.append(f"| {r['n']} | {r['task']} | {cached} | {_join(r['created'])} "
+                   f"| {_join(r['removed'], '{n_tokens} {how}')} | {span} |")
     for r in reqs:
         at = divergence(r, n_swa) if r["full_reprocess"] else None
         if at is None:

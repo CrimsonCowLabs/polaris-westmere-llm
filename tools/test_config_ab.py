@@ -6,7 +6,8 @@ import unittest
 from pathlib import Path
 
 from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_config, env_value,
-                       failed_result, is_spill, journal_cmd, parse_config, save_journal, parse_fdinfo, render_table,
+                       failed_result, is_spill, journal_cmd, parse_config, parse_fdinfo,
+                       render_table, save_journal,
                        replay_session, restoring, spill_reasons, spilled_mib, summarize,
                        parse_config_env, with_env_line, with_env_value)
 from test_replay import fake_llama_server, record
@@ -180,6 +181,9 @@ class FakeService:
 
     def wait_healthy(self):
         pass
+
+    def journal(self, since):
+        return f"log since {since}\n"
 
 
 class Restore(unittest.TestCase):
@@ -436,12 +440,25 @@ class Journal(unittest.TestCase):
                           "-o", "cat", "--no-pager"])
 
     def test_saves_the_units_log_since_the_config_started(self):
-        svc = FakeService(ENV)
-        svc.journal = lambda since: f"log since {since}\n"
         with tempfile.TemporaryDirectory() as d:
             path = Path(d, "journal-a.log")
-            save_journal(svc, 1765500000, path)
+            save_journal(FakeService(ENV), 1765500000, path)
             self.assertEqual(path.read_text(), "log since 1765500000\n")
+
+    def test_a_failing_journalctl_only_warns(self):
+        # Saving the log must not turn a measured (or already failing) config into a
+        # different failure.
+        svc = FakeService(ENV)
+
+        def broken(since):
+            raise OSError("journalctl: no such unit")
+        svc.journal = broken
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(err):
+            path = Path(d, "journal-a.log")
+            save_journal(svc, 1765500000, path)
+            self.assertFalse(path.exists())
+        self.assertIn("journal not saved", err.getvalue())
 
 
 class ReplayPass(unittest.TestCase):

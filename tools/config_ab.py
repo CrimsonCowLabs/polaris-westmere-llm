@@ -369,15 +369,23 @@ class SystemdService:
 
 
 def journal_cmd(unit, since):
-    """journalctl command for `unit`'s messages since the epoch time `since`
-    (whole seconds, so a line from that second is kept), without metadata."""
+    """journalctl command for `unit`'s messages since the epoch time `since`,
+    without metadata. It rounds down to the second, so the log can open with
+    the previous server's last lines; checkpoint_log.py skips everything before
+    the first request."""
     return ["journalctl", "-u", unit, "--since", f"@{int(since)}", "-o", "cat", "--no-pager"]
 
 
 def save_journal(service, since, path):
     """Write the service's log since `since` to `path`. It holds prompt text
-    at verbose levels, so keep it under bench-results/ (not committed)."""
-    Path(path).write_text(service.journal(since))
+    at verbose levels, so keep it under bench-results/ (not committed).
+    Best effort: a failure only warns, so it never decides a config's result."""
+    try:
+        text = service.journal(since)
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"  warning: journal not saved to {path}: {e}", file=sys.stderr, flush=True)
+        return
+    Path(path).write_text(text)
 
 
 def find_gpu_meminfo():
@@ -485,22 +493,24 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
           file=sys.stderr, flush=True)
     service.write_env(config_env_text(original_env, args, env))
     started = time.time()
-    service.restart()  # also empties the prompt cache
-    with MemSampler(devdir, service.main_pid) as mem:
-        service.wait_healthy()
-        time.sleep(2)  # let load-time staging buffers go before taking the GTT level
-        mem.mark_startup()
-        server = service.server_url()
-        rows = replay_session(server, recs, out_dir / f"replay-{name}.jsonl",
-                              a.max_tokens, "capped")
-        decode = None
-        if a.decode_pass:
-            decode = summarize(replay_session(
-                server, recs[:a.decode_requests or None],
-                out_dir / f"decode-{name}.jsonl", None, "uncapped"))["decode_median"]
-    if a.journal:
-        save_journal(service, started, out_dir / f"journal-{name}.log")
-    spill =is_spill(mem.spill_peak, mem.gtt_growth)
+    try:
+        service.restart()  # also empties the prompt cache
+        with MemSampler(devdir, service.main_pid) as mem:
+            service.wait_healthy()
+            time.sleep(2)  # let load-time staging buffers go before taking the GTT level
+            mem.mark_startup()
+            server = service.server_url()
+            rows = replay_session(server, recs, out_dir / f"replay-{name}.jsonl",
+                                  a.max_tokens, "capped")
+            decode = None
+            if a.decode_pass:
+                decode = summarize(replay_session(
+                    server, recs[:a.decode_requests or None],
+                    out_dir / f"decode-{name}.jsonl", None, "uncapped"))["decode_median"]
+    finally:  # a config that failed is the one whose log you want
+        if a.journal:
+            save_journal(service, started, out_dir / f"journal-{name}.log")
+    spill = is_spill(mem.spill_peak, mem.gtt_growth)
     if mem.spill_peak is None:
         print(f"  {name}: no amdgpu fdinfo for the server process; spill not checked",
               file=sys.stderr, flush=True)
