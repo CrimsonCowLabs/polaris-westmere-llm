@@ -176,8 +176,29 @@ line to `kernels/difftest/benches/kernels.rs` with the same pair (`b.vec_dot::<X
 kernel, reference)`). A new block type also needs a `Block` impl (random blocks + edge cases)
 in `kernels/difftest/src/blocks.rs`, which both the tests and the benchmark use.
 
-When you sync a working copy from the MacBook, don't preserve mtimes (`rsync -rlp --checksum`,
-not `rsync -a`). An older mtime on a changed file makes cargo keep a stale build.
+### Syncing a MacBook working copy to the Mac Pro
+
+Commits are signed on the MacBook, so code is often edited there and built on the Mac Pro.
+Sync it onto a real clone, never into an empty directory:
+
+```sh
+# once, on the Mac Pro
+git clone --recurse-submodules git@github.com:CrimsonCowLabs/polaris-westmere-llm.git ~/src/<dir>
+
+# each sync, from the MacBook working copy (a git worktree works too)
+rsync -rlp --checksum --delete --exclude .git --exclude build/ --exclude target/ \
+  ./ aaron@ubuntu-macpro:~/src/<dir>/
+```
+
+- **`--exclude .git`, with no trailing slash.** In a git worktree, `.git` and
+  `third_party/llama.cpp/.git` are *files* that point at MacBook paths, and `.git/` only matches
+  directories. Copied over, they leave the submodule without a usable repository on the host.
+  `scripts/build-llama-patched.sh` and `tools/kl_gate.py` both need that repository. The pattern
+  also stops `--delete` from removing the host clone's own `.git` (#31).
+- **`-rlp --checksum`, not `rsync -a`.** Keeping an older mtime on a changed file makes cargo
+  keep a stale build.
+- **If your branch moves the submodule pin,** check out the new commit in the host clone's
+  submodule: the sync carries files, not the pin.
 
 ## License
 
