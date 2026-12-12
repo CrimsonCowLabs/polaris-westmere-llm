@@ -200,6 +200,68 @@ rsync -rlp --checksum --delete --exclude .git --exclude build/ --exclude target/
 - **If your branch moves the submodule pin,** check out the new commit in the host clone's
   submodule: the sync carries files, not the pin.
 
+## Live service
+
+The Mac Pro serves gpt-oss-20b to OpenCode with the `llama-server` systemd unit
+(`deploy/llama-server.service`). Its settings are in `/etc/default/llama-server`, which is
+host-local: `deploy/llama-server.env.example` is the reference copy, with the reasons for each
+flag.
+
+**Which build it runs (#34):** the repo's **stock** submodule build, from a dedicated clone that
+exists only to serve it:
+
+```
+LLAMA_BIN=/home/aaron/src/pwl-deploy/build/llama-stock/bin/llama-server
+```
+
+Don't build into `~/src/pwl-deploy` for experiments, and don't point the service at a working
+copy or a scratch clone. The binaries in a CMake build dir find their `libggml*.so` and
+`libllama.so` through an absolute RPATH into that same dir, so the build can't be moved or
+renamed once built. The patched build isn't deployed: the scalar Rust kernel brings no
+speed-up (#30).
+
+`deploy/install-llama-server.sh` installs the unit and the chat template, restarts the service
+and waits for `/health` (`HEALTH_TIMEOUT`, default 300 s). It exits non-zero, with the reason
+and the journal's tail, if the server doesn't come up. It never rewrites an existing
+`/etc/default/llama-server`: it only creates one from the example on a first install. So a
+change to `LLAMA_ARGS` or `LLAMA_BIN` is an edit of that file on the host, then a rerun of the
+install script.
+
+### Updating after a submodule bump
+
+Once the bump is on `main` and its benchmarks are rerun (`AGENTS.md`), on the Mac Pro:
+
+```sh
+cd ~/src/pwl-deploy
+git pull --ff-only && git submodule update --init
+scripts/build-llama-stock.sh          # rebuilds build/llama-stock in place
+deploy/install-llama-server.sh        # restarts on the new build, waits for /health
+sudo readlink /proc/$(systemctl show -p MainPID --value llama-server)/exe
+```
+
+Build first, then restart straight away. The running server keeps the files it loaded: the
+linker writes each binary and library as a new file (a new inode) rather than over the old
+one, so the build doesn't disturb it. But any start between the build and the restart (a
+crash and `Restart=on-failure`, say) gets the new build, so don't leave a rebuilt tree
+unrestarted. If the bump changes recommended flags, edit `/etc/default/llama-server` before
+the install script runs. If the new build fails its health check, roll back (below), fix, and
+rebuild.
+
+### Rollback
+
+`/etc/default/llama-server.pre-34` is the env file from before #34: the hand-built
+`~/src/llama.cpp` (the same llama.cpp commit, `0bc838c`) without `--ctx-checkpoints 64`. Keep
+both the file and that checkout; they're the rollback. `/etc/default/llama-server.post-34` is
+the env file #34 deployed. To roll back, on the Mac Pro:
+
+```sh
+sudo cp /etc/default/llama-server.pre-34 /etc/default/llama-server && ~/src/pwl-deploy/deploy/install-llama-server.sh
+```
+
+and to roll forward again, the same with `.post-34`. The install script's `OK: llama-server is
+up and healthy` line is the health check; `curl -s http://100.71.141.80:8080/health` answers
+`{"status":"ok"}`, and the `readlink` above shows which binary runs.
+
 ## License
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

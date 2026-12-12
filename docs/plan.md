@@ -116,7 +116,7 @@ Mac's own startup menu is invisible.
       divergence at 11 692), and even an exact one would leave ~9.7k tokens to prefill. 81 s
       is far from a ~5 s warm turn, because the template drops earlier reasoning. The
       template option is #36, and it needs a quality check.
-    - It is in `deploy/llama-server.env.example`. Putting it on the live service is #34.
+    - It is in `deploy/llama-server.env.example`, and on the live service since #34.
   - `--cache-ram` ≈ 32 GB.
 - Small-batch prefill (#13, `docs/bench/phase1.md`):
   - **`--load-mode none`** keeps the CPU experts in a pinned `Vulkan_Host` buffer (6.2 GB)
@@ -272,7 +272,11 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      123/123/123 s, cold turn 56.0/56.0/55.8 vs 56.1/56.0/56.1 s, same peak VRAM (7685 MiB).
      Decode median (3 uncapped requests) 4.58/4.53/4.54 vs 4.40/4.54/4.53 tok/s; sampling isn't
      greedy, so reply lengths differ between runs, and per-request rates overlap (4.37–4.66 vs
-     4.30–4.65), so the 4.40 is noise. The live service still runs `~/src/llama.cpp`.
+     4.30–4.65), so the 4.40 is noise. Since #34 the live service runs this stock build, from
+     `~/src/pwl-deploy` (README, "Live service"), with `--ctx-checkpoints 64`; the hand-built
+     `~/src/llama.cpp` and `/etc/default/llama-server.pre-34` are kept as the rollback. A replay
+     of the Phase 1 live recording on the deployed service matched #33: request 28 81.3 s
+     (9 643 cached / 11 731 new), session TTFT 318 s, no spill.
    - Kernel crate done (#26): `kernels/` (`pwl-kernels`, staticlib + rlib, no dependencies)
      exports `pwl_vec_dot_mxfp4_q8_0`, a `ggml_vec_dot_t`, as a scalar port of the MXFP4 × Q8_0
      vec_dot. The differential harness (`kernels/difftest/`) compiles ggml's quants sources
