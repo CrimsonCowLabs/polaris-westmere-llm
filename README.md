@@ -186,15 +186,24 @@ Sync it onto a real clone, never into an empty directory:
 git clone --recurse-submodules git@github.com:CrimsonCowLabs/polaris-westmere-llm.git ~/src/<dir>
 
 # each sync, from the MacBook working copy (a git worktree works too)
-rsync -rlp --checksum --delete --exclude .git --exclude build/ --exclude target/ \
+rsync -rlp --checksum --delete --exclude .git --exclude /third_party/llama.cpp/ \
+  --exclude /bench-results/ --exclude build/ --exclude target/ \
   ./ aaron@ubuntu-macpro:~/src/<dir>/
 ```
 
-- **`--exclude .git`, with no trailing slash.** In a git worktree, `.git` and
-  `third_party/llama.cpp/.git` are *files* that point at MacBook paths, and `.git/` only matches
-  directories. Copied over, they leave the submodule without a usable repository on the host.
-  `scripts/build-llama-patched.sh` and `tools/kl_gate.py` both need that repository. The pattern
-  also stops `--delete` from removing the host clone's own `.git` (#31).
+- **`--exclude .git`, with no trailing slash.** In a git worktree, `.git` is a *file* that
+  points at a MacBook path, and `.git/` only matches directories. The pattern also stops
+  `--delete` from removing the host clone's own `.git` (#31).
+- **`--exclude /third_party/llama.cpp/`: the sync never touches the submodule.** The host
+  clone's own submodule checkout is what builds use. The submodule is never edited in place
+  (patches are applied to a copy), so there's nothing to carry. Without this exclude, syncing
+  from a worktree whose submodule isn't initialised (an empty directory, which is the default
+  for a new worktree) makes `--delete` wipe the host's submodule: about 5.6k files. Copying a
+  worktree's submodule `.git` *file* would also leave it without a usable repository, and
+  `scripts/build-llama-patched.sh` and `tools/kl_gate.py` both need that repository.
+- **`--exclude /bench-results/`: host-only results survive.** `bench-results/` is ignored by
+  git and holds recordings and benchmark output that exist only on the host. Without the
+  exclude, `--delete` removes them on every sync.
 - **`-rlp --checksum`, not `rsync -a`.** Keeping an older mtime on a changed file makes cargo
   keep a stale build.
 - **If your branch moves the submodule pin,** check out the new commit in the host clone's
