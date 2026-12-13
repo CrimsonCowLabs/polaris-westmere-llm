@@ -120,7 +120,7 @@ def with_answer(recs, i, k, answer):
         msgs = _messages(recs[j])
         if msgs is not None and len(msgs) > k and msgs[k] == original:
             new = list(msgs)
-            new[k] = {"role": "assistant", "content": answer}
+            new[k] = dict(original, content=answer)
             out[j] = dict(recs[j], request=dict(recs[j]["request"], messages=new))
     return out
 

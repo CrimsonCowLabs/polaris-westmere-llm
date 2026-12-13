@@ -2,9 +2,11 @@ import contextlib
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
+from config_ab import main as config_ab_main
 from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_config, env_value,
                        failed_result, is_spill, journal_cmd, parse_config, parse_fdinfo,
                        render_table, save_journal,
@@ -539,11 +541,41 @@ class TurnReplay(unittest.TestCase):
         self.assertGreaterEqual(served[1]["arrived"] - served[0]["arrived"], 0.3)
         self.assertEqual(served[1]["body"]["messages"], recs[1]["request"]["messages"])
 
+    def test_no_reading_time_after_the_last_request(self):
+        t0 = time.monotonic()
+        self.replay(two_turns()[:1], Turns(gap=1.0, seed=37, extra=(0,)))
+        self.assertLess(time.monotonic() - t0, 0.9)
+
     def test_without_turns_the_replay_is_unchanged(self):
         served, lines, _, _ = self.replay(two_turns(), None)
         self.assertEqual([s["body"].get("max_tokens") for s in served], [8] * 4)
         self.assertEqual(served[2]["body"]["messages"][4], ANSWER)
         self.assertFalse(any("turn_answer" in l for l in lines))
+
+
+class TurnArgs(unittest.TestCase):
+    """Bad turn options are refused before any service is touched."""
+
+    def refused(self, *args):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(io.StringIO()) as err:
+            session = Path(d, "s.jsonl")
+            session.write_text("".join(json.dumps(r) + "\n" for r in two_turns()))
+            with self.assertRaises(SystemExit):
+                config_ab_main(["--session", str(session), "--config", "a=",
+                                "--out", d, *args])
+        return err.getvalue()
+
+    def test_prewarm_needs_a_turn_gap(self):
+        self.assertIn("--prewarm needs --turn-gap", self.refused("--prewarm"))
+
+    def test_turn_end_needs_a_turn_gap(self):
+        self.assertIn("--turn-end needs --turn-gap", self.refused("--turn-end", "1"))
+
+    def test_turn_end_must_name_a_request_of_the_session(self):
+        for n in ("0", "5"):
+            with self.subTest(n):
+                self.assertIn("the session has requests 1-4",
+                              self.refused("--turn-gap", "0", "--turn-end", n))
 
 
 class ThroughPrewarmProxy(unittest.TestCase):

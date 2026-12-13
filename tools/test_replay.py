@@ -215,6 +215,14 @@ class WithAnswer(unittest.TestCase):
             self.assertEqual(out[j]["request"]["messages"][5:], recs[j]["request"]["messages"][5:])
         self.assertEqual(out[:2], recs[:2])
 
+    def test_other_fields_of_the_resent_answer_are_kept(self):
+        recs = two_turns()
+        for rec in recs[2:]:
+            rec["request"]["messages"][4] = dict(ANSWER, name="build")
+        out = with_answer(recs, 1, 4, "x")
+        self.assertEqual(out[2]["request"]["messages"][4],
+                         {"role": "assistant", "content": "x", "name": "build"})
+
     def test_the_recording_is_not_modified(self):
         recs = two_turns()
         before = json.dumps(recs)

@@ -13,8 +13,10 @@ The client's own traffic is passed through unchanged and never waits on the
 proxy. With `--parallel 1`, a request that arrives during a pre-warm queues
 behind it on the server: if the request continues the pre-warmed messages it
 waits and then reuses the prefill; if it doesn't (a compaction, a retry, an
-edited message), the proxy cancels the pre-warm first by closing its
-connection, so llama-server drops the task. Pre-warm outcomes are logged as
+edited message), the proxy first cancels the pre-warm by closing its
+connection. llama-server notices and drops the task at its next check, so the
+request can still wait for the prefill batch in progress (about 4 s on the
+Mac Pro, #37). Pre-warm outcomes are logged as
 JSON lines (stderr, or --log); a failed pre-warm never fails a request.
 
     python3 tools/prewarm.py --listen 100.71.141.80:8081 \\

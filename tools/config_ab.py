@@ -516,7 +516,7 @@ def replay_session(server, recs, out_path, max_tokens, label, turns=None):
                   + (" (capped: client aborted)" if line.get("abort_capped") else "")
                   + (f" (turn end, {m['completion_chunks']} chunks)" if i in stops else ""),
                   file=sys.stderr, flush=True)
-            if i in stops:
+            if i in stops and i + 1 < len(recs):
                 time.sleep(turns.gap)
     return [{**r, "abort_capped": c} for r, c in zip(report_rows(out_path), capped)]
 
@@ -636,12 +636,17 @@ def main(argv=None):
         ap.error("config names must be unique")
     if a.turn_end and a.turn_gap is None:
         ap.error("--turn-end needs --turn-gap")
+    if a.prewarm and a.turn_gap is None:
+        ap.error("--prewarm needs --turn-gap: a capped replay never ends a turn")
     try:
         envs = env_by_config(names, a.config_env)
     except ValueError as e:
         ap.error(str(e))
     with open(a.session) as f:
         recs = [json.loads(l) for l in f if l.strip()]
+    bad = [n for n in a.turn_end if not 1 <= n <= len(recs)]
+    if bad:
+        ap.error(f"--turn-end {bad[0]}: the session has requests 1-{len(recs)}")
     out_dir = Path(a.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     devdir = find_gpu_meminfo()
