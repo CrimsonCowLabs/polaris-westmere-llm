@@ -118,7 +118,9 @@ Mac's own startup menu is invisible.
       template option is #36, and it needs a quality check.
     - It is in `deploy/llama-server.env.example`, and on the live service since #34.
   - **Pre-warm the next turn: ship `tools/prewarm.py` in front of the live service** (#37,
-    `docs/bench/phase1.md`, "Pre-warming turn 2"). Deploying it is its own ticket.
+    `docs/bench/phase1.md`, "Pre-warming turn 2"). Deployed as the `llama-prewarm` unit on
+    port 8081 (#38; README, "Pre-warm proxy"), which logs how often a reply arrives before
+    its pre-warm is done. `tools/prewarm_report.py` turns that log into #36's Trigger figures.
     - What it does: when a response ends a turn, the proxy prefills the next prompt (the
       request's messages, the answer as OpenCode resends it, cut before the new user message)
       while the user reads. It uses `/apply-template` and `/completion` with `n_predict: 0`.

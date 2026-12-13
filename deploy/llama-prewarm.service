@@ -1,0 +1,32 @@
+[Unit]
+Description=Pre-warm proxy (tools/prewarm.py) in front of llama-server on the tailnet
+Documentation=https://github.com/CrimsonCowLabs/polaris-westmere-llm
+# No Requires= on llama-server: restarting or stopping llama-server must not take
+# the proxy with it. While llama-server is down the proxy answers 502.
+After=network-online.target tailscaled.service llama-server.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=aaron
+# Port OpenCode uses through the proxy; llama-server itself stays on LLAMA_PORT
+# (8080), which is the rollback.
+Environment=PREWARM_PORT=8081
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Read only, for LLAMA_HOST and LLAMA_PORT: the proxy listens on the same
+# tailnet address and forwards to llama-server there.
+EnvironmentFile=/etc/default/llama-server
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 60); do ip -o addr show dev tailscale0 2>/dev/null | grep -qF " ${LLAMA_HOST}/" && exit 0; sleep 1; done; echo "tailscale0 has no ${LLAMA_HOST}" >&2; exit 1'
+# Recording off (no --record) and no --log: the only output is the startup line
+# and numbers-only pre-warm events on stderr, i.e. this unit's journal, which
+# tools/prewarm_report.py reads. Runs from the deploy clone (#34).
+ExecStart=/usr/bin/python3 -u /home/aaron/src/pwl-deploy/tools/prewarm.py --listen ${LLAMA_HOST}:${PREWARM_PORT} --upstream http://${LLAMA_HOST}:${LLAMA_PORT}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

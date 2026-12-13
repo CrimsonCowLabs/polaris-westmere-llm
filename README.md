@@ -262,6 +262,63 @@ and to roll forward again, the same with `.post-34`. The install script's `OK: l
 up and healthy` line is the health check; `curl -s http://100.71.141.80:8080/health` answers
 `{"status":"ok"}`, and the `readlink` above shows which binary runs.
 
+### Pre-warm proxy (`llama-prewarm`, #38)
+
+The `llama-prewarm` unit (`deploy/llama-prewarm.service`) runs `tools/prewarm.py` from the
+deploy clone, on the same tailnet address, **port 8081**, in front of llama-server on 8080. When
+an answer ends a turn, it prefills the next turn's prompt while you read, so turn 2 starts warm
+(#37: request 28 of the Phase 1 live recording, 81.6 s → 3.1 s). A reply that arrives before the
+pre-warm is done waits for it and reuses it, so replying early is never slower than going
+straight to 8080. It runs as `aaron`, with recording off: it writes nothing to disk, and its only
+output is numbers-only JSON events in its journal (`journalctl -u llama-prewarm`). It doesn't
+depend on llama-server's unit, so restarting llama-server leaves it running (it answers 502
+meanwhile).
+
+**OpenCode should use port 8081.** Switching is a step on the MacBook, in your own environment:
+wherever you set `MACPRO_PORT` for `deploy/opencode.json` (your shell profile, or the command
+line you start OpenCode with), set
+
+```sh
+MACPRO_PORT=8081    # through the pre-warm proxy
+```
+
+and start a new OpenCode session. **To roll back**, set `MACPRO_PORT=8080` (llama-server
+directly; it stays reachable there) and start a new session. To take the proxy out of service on
+the host as well: `sudo systemctl disable --now llama-prewarm`.
+
+Port 8081 is now taken, so a recording session (`tools/recproxy.py`,
+`docs/bench/phase1-live.md`) listens on another port, e.g. 8082, with `MACPRO_PORT` set to match.
+
+**Install, or update after a pull**, on the Mac Pro:
+
+```sh
+cd ~/src/pwl-deploy
+git pull --ff-only                       # plus the llama-server steps above if the pin moved
+deploy/install-llama-prewarm.sh          # restarts the proxy, waits for 200 on :8081/health
+systemctl is-active llama-prewarm; systemctl is-enabled llama-prewarm
+```
+
+The install script never touches llama-server or `/etc/default/llama-server` (it only reads
+`LLAMA_HOST` from it). It waits up to `PROXY_TIMEOUT` (default 60 s) for `/health` to answer
+200 *through* the proxy, and exits non-zero with the journal's tail otherwise. A restart of the
+proxy drops a pre-warm in progress, nothing else.
+
+**Reply-speed report** (#36's Trigger). On the Mac Pro:
+
+```sh
+journalctl -u llama-prewarm -o cat --no-pager \
+  | python3 ~/src/pwl-deploy/tools/prewarm_report.py --since <measurement start>
+```
+
+`--since` takes the measurement start posted on #36 (UTC, ISO-8601); it leaves out the deploy's
+own test replay. The report gives the turn boundaries seen (one per turn-ending answer: each
+`prewarm_done`, `_failed`, `_cancelled` or `_skipped` event), the share of turns that reused an
+unfinished pre-warm and their median wait, the skipped turns (a reply before the pre-warm was
+even sent) and the fast-reply share (reused unfinished + skipped), which is what #36's 25% / 10%
+thresholds use. `--json` prints the same figures as JSON. The journal's retention bounds how
+far back it can see; `journalctl --disk-usage` and `journalctl -u llama-prewarm | head -n1`
+show what's kept.
+
 ## License
 
 Dual-licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
