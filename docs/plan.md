@@ -3,7 +3,7 @@
 Status: agreed 2026-12-09. Host installed 2026-12-10. Phases 0 and 1 are done. Phase 2's
 pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3's SSSE3 MXFP4 vec_dot
 (#39) passed its gate and ships (2026-12-13, #40): decode 3.1× with the service split (tg64
-4.55 → 14.01 tok/s). Deploying it is a separate ticket.
+4.55 → 14.01 tok/s). The live service runs it since 2026-12-13 (#41; README, "Live service").
 
 ## Goal
 
@@ -296,7 +296,7 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      123/123/123 s, cold turn 56.0/56.0/55.8 vs 56.1/56.0/56.1 s, same peak VRAM (7685 MiB).
      Decode median (3 uncapped requests) 4.58/4.53/4.54 vs 4.40/4.54/4.53 tok/s; sampling isn't
      greedy, so reply lengths differ between runs, and per-request rates overlap (4.37–4.66 vs
-     4.30–4.65), so the 4.40 is noise. Since #34 the live service runs this stock build, from
+     4.30–4.65), so the 4.40 is noise. From #34 to #41 the live service ran this stock build, from
      `~/src/pwl-deploy` (README, "Live service"), with `--ctx-checkpoints 64`; the hand-built
      `~/src/llama.cpp` and `/etc/default/llama-server.pre-34` are kept as the rollback. A replay
      of the Phase 1 live recording on the deployed service matched #33: request 28 81.3 s
@@ -354,9 +354,15 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      - perf: vec_dot is 49% of a service-split decode (79–82% before); libgomp barrier waiting is
        next at 40%, and `quantize_row_q8_0` is under 0.3%. CPU only, the scalar Q8_0 × Q8_0
        vec_dot (dense weights, on the GPU in the service split) is next at 40%.
-     - Follow-ups: deploy the patched build; re-run the `--n-cpu-moe` A/B and the offload
-       threshold sweep; measure NUMA placement (Phase 5) before Phase 4, which the profile says
-       would gain almost nothing.
+     - Follow-ups: re-run the `--n-cpu-moe` A/B and the offload threshold sweep; measure NUMA
+       placement (Phase 5) before Phase 4, which the profile says would gain almost nothing.
+   - **Deployed (#41, 2026-12-13).** The live service runs the patched build,
+     `~/src/pwl-deploy/build/llama-patched` (README, "Live service"); only `LLAMA_BIN` changed,
+     and the stock build beside it plus `/etc/default/llama-server.pre-41` are the rollback,
+     tested once each way. A replay of the Phase 0 session on the deployed service matched #40:
+     session TTFT 193 s, warm median 6.5 s, cold turn 55.6 s, decode 13.46 tok/s (3-request
+     median of the server's rate), peak VRAM 7699 MiB, no spill (`docs/bench/phase3.md`,
+     "Deployed").
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
    After Phase 3 it is under 0.3% of decode samples (#40), so this phase is likely to be
    reordered or dropped.

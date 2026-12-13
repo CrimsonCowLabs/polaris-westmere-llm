@@ -362,3 +362,44 @@ vec_dot (40% CPU only; on the GPU in the service split). Follow-ups for #4:
   Phase 5 (NUMA) is now worth measuring before Phase 4.
 - The SIMD float tail (−14% kernel time in cache, #39) matters less now that half of a
   service-split decode token is waiting.
+
+## Deployed (#41)
+
+On 2026-12-13 the live `llama-server` moved to the patched build, built with
+`scripts/build-llama-patched.sh` in the deploy clone `~/src/pwl-deploy` at `2062169` (submodule
+`0bc838c`; 375 s, `OK: all 122 binaries are Westmere-clean; pwl_vec_dot_mxfp4_q8_0 in
+libggml-cpu.so.1.2.0; llama.cpp 0bc838c75 + 2 patches`). The stock build in the same clone was
+left as it was (`llama-server` sha256 unchanged). README, "Live service", has the commands.
+
+- **Env file.** `/etc/default/llama-server` was copied to `.pre-41` first (sha256
+  `893c95fc…738c`, the same as `.post-34`). The new file, also kept as `.post-41` (sha256
+  `98956bd1…39a0`), differs in one line:
+  `LLAMA_BIN=/home/aaron/src/pwl-deploy/build/llama-patched/bin/llama-server`, was
+  `…/build/llama-stock/bin/llama-server`. `deploy/install-llama-server.sh`: `OK: llama-server is
+  up and healthy at http://100.71.141.80:8080 (ready after 10s)`.
+- **Checks.** `/proc/<MainPID>/exe` is the patched `llama-server`, and all 45 mapped llama/ggml
+  objects come from `build/llama-patched`. `--version` gives `version: 1.1.1-dev (build 13150,
+  commit 0bc838c75)` and `/props` `build_info` `b13150-0bc838c75`. The journal has `W ggml_cpu_init: MXFP4 vec_dot =
+  pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)` after every start. `/health` answers `ok` on 8080 and
+  through `llama-prewarm` on 8081, and both units are active.
+- **Rollback test.** Copy `.pre-41`, run the install script: stock `llama-server`, env
+  `893c95fc…`, healthy after 10 s on 8080 and 8081. Then `.post-41` and the install script again:
+  patched, env `98956bd1…`, healthy after 10 s, kernel line in the journal.
+- **Replay.** `tools/config_ab.py --config deployed= --decode-pass --decode-requests 3` on the
+  Phase 0 session, against the server on 8080, not with `--via` through the live proxy: #36's
+  reply-speed measurement reads that proxy's journal. The env file was restored byte-identical
+  afterwards.
+
+| | session TTFT | TTFT median | p90 | cold turn | warm median | decode (3 req.) | peak VRAM | spill |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| #40 patched / patched-2 | 194 / 193 s | 7.0 s | 18.0 s | 55.5 / 55.3 s | 6.5 s | 13.18 / 12.89 tok/s | 7699 MiB | 0 |
+| deployed (#41) | 193 s | 7.0 s | 18.0 s | 55.6 s | 6.5 s | **13.46 tok/s** | 7699 MiB | 0 |
+
+Server decode per uncapped request: 14.03 / 13.46 / 13.30 tok/s (#40: 13.82 / 13.18 / 13.13 and
+13.70 / 12.80 / 12.89). The cold turn's prefill took 55.2 s, the warm prefill median is 85.4
+t/s, and GTT grew the usual 594 MiB.
+
+Outage, 2026-12-13 PST: the deploy restart 13:21:19–13:21:30, the rollback test 13:21:49–13:22:14
+(two restarts), and the replay 13:22:19–13:26:48, which restarts the unit at each end and holds
+the server meanwhile. About 5.5 min in all. Raw outputs are on the Mac Pro in
+`~/src/pwl-issue41/out/`.

@@ -231,18 +231,40 @@ The Mac Pro serves gpt-oss-20b to OpenCode with the `llama-server` systemd unit
 host-local: `deploy/llama-server.env.example` is the reference copy, with the reasons for each
 flag.
 
-**Which build it runs (#34):** the repo's **stock** submodule build, from a dedicated clone that
+**Which build it runs (#41):** the repo's **patched** build with the SSSE3 MXFP4 vec_dot
+(`scripts/build-llama-patched.sh`; Phase 3, `docs/bench/phase3.md`), from a dedicated clone that
 exists only to serve it:
 
 ```
-LLAMA_BIN=/home/aaron/src/pwl-deploy/build/llama-stock/bin/llama-server
+LLAMA_BIN=/home/aaron/src/pwl-deploy/build/llama-patched/bin/llama-server
 ```
+
+The stock build of the same commit, `build/llama-stock` in the same clone, stays beside it as
+the rollback (#34 deployed it). The patched build gives the same output as stock (KL gate KLD 0,
+greedy token-identical) and decodes about 3× faster: llama-bench tg64 4.55 → 14.0 tok/s,
+replay decode about 4.5 → 13 tok/s (#40). Prefill is unchanged. Three ways to tell which build
+is running:
+
+```sh
+sudo readlink /proc/$(systemctl show -p MainPID --value llama-server)/exe
+journalctl -u llama-server -b -o cat | grep 'MXFP4 vec_dot'   # patched only:
+#   W ggml_cpu_init: MXFP4 vec_dot = pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)
+curl -s http://100.71.141.80:8080/props | python3 -c 'import json,sys; print(json.load(sys.stdin)["build_info"])'
+```
+
+The last prints the llama.cpp build (`b13150-0bc838c75`), the same for both builds.
+
+**The patched build needs SSSE3, and nothing checks for it at run time.** There is no CPU
+detection and no fallback to ggml's own vec_dot: on a CPU without SSSE3 the first MXFP4 dot
+product dies with an illegal instruction (see "Kernel crate", "CPU requirement"). Both builds
+are compiled for SSE4.2 (`GGML_SSE42=ON`), which already implies SSSE3, so on Westmere this adds
+no requirement. Don't copy either build to another host without checking
+`grep -wc ssse3 /proc/cpuinfo` (and `sse4_2`).
 
 Don't build into `~/src/pwl-deploy` for experiments, and don't point the service at a working
 copy or a scratch clone. The binaries in a CMake build dir find their `libggml*.so` and
-`libllama.so` through an absolute RPATH into that same dir, so the build can't be moved or
-renamed once built. The patched build isn't deployed: the scalar Rust kernel brought no
-speed-up (#30), and the SSSE3 kernel (#39) waits for the Phase 3 gate (KL gate and decode A/B).
+`libllama.so` through an absolute RPATH into that same dir, so a build can't be moved or
+renamed once built.
 
 `deploy/install-llama-server.sh` installs the unit and the chat template, restarts the service
 and waits for `/health` (`HEALTH_TIMEOUT`, default 300 s). It exits non-zero, with the reason
@@ -251,17 +273,29 @@ and the journal's tail, if the server doesn't come up. It never rewrites an exis
 change to `LLAMA_ARGS` or `LLAMA_BIN` is an edit of that file on the host, then a rerun of the
 install script.
 
-### Updating after a submodule bump
+### Rebuilding after a submodule bump or a kernel change
 
-Once the bump is on `main` and its benchmarks are rerun (`AGENTS.md`), on the Mac Pro:
+Once the change is on `main` and its gate has passed (a kernel change: differential tests, KL
+gate and decode A/B, as in `docs/bench/phase3.md`; a submodule bump: rerun the benchmarks,
+`AGENTS.md`), on the Mac Pro:
 
 ```sh
 cd ~/src/pwl-deploy
 git pull --ff-only && git submodule update --init
-scripts/build-llama-stock.sh          # rebuilds build/llama-stock in place
+source ~/.cargo/env
+scripts/build-llama-patched.sh        # kernels + patch set, rebuilds build/llama-patched in place
+scripts/build-llama-stock.sh          # after a submodule bump only: keeps the rollback on the same commit
 deploy/install-llama-server.sh        # restarts on the new build, waits for /health
 sudo readlink /proc/$(systemctl show -p MainPID --value llama-server)/exe
+journalctl -u llama-server -n 200 -o cat | grep 'MXFP4 vec_dot'
 ```
+
+`build-llama-patched.sh` rebuilds the kernel crate (`scripts/build-kernels.sh`), resets
+`build/llama-patched-src` to the submodule's commit and reapplies the patch set, so the one
+command covers both a kernel change and a bump. A patch that no longer applies after a bump
+fails before cmake runs: refresh the patch set ("Patch set" above), and the service keeps
+running the old build meanwhile. A kernel-only change leaves the stock build alone; rebuild it
+after a bump so the rollback stays on the same llama.cpp commit.
 
 Build first, then restart straight away. The running server keeps the files it loaded: the
 linker writes each binary and library as a new file (a new inode) rather than over the old
@@ -273,18 +307,23 @@ rebuild.
 
 ### Rollback
 
-`/etc/default/llama-server.pre-34` is the env file from before #34: the hand-built
-`~/src/llama.cpp` (the same llama.cpp commit, `0bc838c`) without `--ctx-checkpoints 64`. Keep
-both the file and that checkout; they're the rollback. `/etc/default/llama-server.post-34` is
-the env file #34 deployed. To roll back, on the Mac Pro:
+`/etc/default/llama-server.pre-41` is the env file from before #41 (sha256 `893c95fc…738c`, the
+same file as `.post-34`): the stock build, `build/llama-stock`. `/etc/default/llama-server.post-41`
+is the env file #41 deployed (sha256 `98956bd1…39a0`). The two differ only in `LLAMA_BIN`. Keep
+both files and the stock build dir; they're the rollback. To roll back to stock, on the Mac Pro:
 
 ```sh
-sudo cp /etc/default/llama-server.pre-34 /etc/default/llama-server && ~/src/pwl-deploy/deploy/install-llama-server.sh
+sudo cp /etc/default/llama-server.pre-41 /etc/default/llama-server && ~/src/pwl-deploy/deploy/install-llama-server.sh
 ```
 
-and to roll forward again, the same with `.post-34`. The install script's `OK: llama-server is
+and to roll forward again, the same with `.post-41`. The install script's `OK: llama-server is
 up and healthy` line is the health check; `curl -s http://100.71.141.80:8080/health` answers
-`{"status":"ok"}`, and the `readlink` above shows which binary runs.
+`{"status":"ok"}`, and the `readlink` above shows which binary runs. Each direction was tested
+once in #41 (about 10 s to healthy each way).
+
+The older rollback is still there: `/etc/default/llama-server.pre-34` is the env file from
+before #34, the hand-built `~/src/llama.cpp` (the same llama.cpp commit, `0bc838c`) without
+`--ctx-checkpoints 64`, and `.post-34` is the env file #34 deployed (the same as `.pre-41`).
 
 ### Pre-warm proxy (`llama-prewarm`, #38)
 
@@ -318,7 +357,7 @@ session only. `docs/bench/phase1-live.md` is the runbook.
 
 ```sh
 cd ~/src/pwl-deploy
-git pull --ff-only                       # plus the llama-server steps above if the pin moved
+git pull --ff-only                       # plus the llama-server rebuild above if the pin or a kernel moved
 deploy/install-llama-prewarm.sh          # restarts the proxy, waits for 200 on :8081/health
 systemctl is-active llama-prewarm; systemctl is-enabled llama-prewarm
 ```
