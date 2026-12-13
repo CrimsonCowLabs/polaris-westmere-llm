@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Phase 2 (#27): the patched llama.cpp (MXFP4 vec_dot from the Rust crate) vs stock.
+# Reused as the Phase 3 gate's decode A/B (#40).
 # 1. Greedy identity: each build's llama-server answers one /completion (fixed
 #    seed, temperature 0, return_tokens) and the token ids are compared. perf
-#    samples the server during the request, to show which MXFP4 vec_dot ran.
+#    samples the server during the request, to show which MXFP4 vec_dot ran
+#    (NAME.perf.txt) and the top CPU costs of the decode (NAME.perf-top.txt by
+#    symbol, NAME.perf-dso.txt by library).
 # 2. llama-bench, the builds interleaved, ROUNDS rounds, with the Phase 1 thread
-#    settings and the service's split (bench/phase1/cpu-sweep.sh's pinned-12 row).
+#    settings and the service's split (bench/phase1/cpu-sweep.sh's pinned-12 row):
+#    pp4, pp128 and tg64. Then tools/bench_rounds.py summarizes the rounds into
+#    rounds.md.
 # The GPU runs need the service's VRAM: it is stopped and restarted on any exit.
-# CPU_ONLY=1 runs step 1 only, on the CPU (-dev none), with the service left up.
+# CPU_ONLY=1 runs both steps on the CPU (-dev none), with the service left up;
+# its llama-bench is tg32 only (#27's CPU-only check).
 #   bench/phase2/patched-vs-stock.sh OUT_DIR [ROUNDS]
 # Env: STOCK, PATCHED (build dirs; default the repo's build/llama-{stock,patched}),
 #      LLAMA_MODEL, LLAMA_UNIT, PORT, CPU_ONLY.
@@ -59,7 +65,12 @@ greedy() {
   sudo kill -INT "$PERF"; wait "$PERF" || true; PERF=
   kill "$PID"; wait "$PID" || true; PID=
   sudo perf report -i "$OUT/$name.perf.data" --stdio --sort dso,symbol 2> /dev/null \
-    | grep -E 'vec_dot_mxfp4' > "$OUT/$name.perf.txt" || true
+    | sed -E 's/[[:space:]]+(-+[[:space:]]*)*$//' > "$OUT/$name.perf-all.txt" || true
+  grep -E 'vec_dot_mxfp4' "$OUT/$name.perf-all.txt" > "$OUT/$name.perf.txt" || true
+  grep -vE '^(#|$)' "$OUT/$name.perf-all.txt" | head -20 > "$OUT/$name.perf-top.txt" || true
+  # libgomp has no symbols, so its share is spread over many address rows: per-DSO totals.
+  sudo perf report -i "$OUT/$name.perf.data" --stdio --sort dso 2> /dev/null \
+    | grep -vE '^(#|$)' | sed -E 's/[[:space:]]+$//' > "$OUT/$name.perf-dso.txt" || true
   echo "== $name: $(grep -o 'MXFP4 vec_dot = .*' "$OUT/$name.server.log" || echo 'MXFP4 vec_dot: no log line (stock)')" >&2
   sed 's/^/   /' "$OUT/$name.perf.txt" >&2
 }
@@ -78,10 +89,14 @@ print("text:", json.dumps(s["content"]))
 EOF
 identical=0
 grep -q IDENTICAL "$OUT/identity.txt" || identical=1
-[[ -z ${CPU_ONLY:-} ]] || exit $identical
 
-BENCH=(-m "$MODEL" -ngl 99 -ncmoe 14 "${THREADS[@]}" -b 2048 -ub 2048 -lm none
-       -p 4,128 -n 64 -r 5 -o jsonl)
+if [[ -n ${CPU_ONLY:-} ]]; then
+  BENCH=(-m "$MODEL" -dev none -ngl 0 "${THREADS[@]}" -p 0 -n 32 -r 5 -o jsonl)
+else
+  BENCH=(-m "$MODEL" -ngl 99 -ncmoe 14 "${THREADS[@]}" -b 2048 -ub 2048 -lm none
+         -p 4,128 -n 64 -r 5 -o jsonl)
+fi
+rm -f "$OUT"/bench-*-*.jsonl "$OUT"/bench-*-*.log  # a rerun's summary pools only its own rounds
 for r in $(seq "$ROUNDS"); do
   for b in stock patched; do
     dir=$STOCK; [[ $b == patched ]] && dir=$PATCHED
@@ -90,4 +105,6 @@ for r in $(seq "$ROUNDS"); do
       || echo "!! bench $b round $r failed (see $OUT/bench-$b-$r.log)" >&2
   done
 done
+python3 "$repo/tools/bench_rounds.py" "$OUT" | tee "$OUT/rounds.md" >&2 \
+  || echo "!! bench_rounds.py could not summarize the rounds (see its ERROR above)" >&2
 exit $identical
