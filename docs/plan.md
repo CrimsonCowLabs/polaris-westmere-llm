@@ -117,6 +117,24 @@ Mac's own startup menu is invisible.
       is far from a ~5 s warm turn, because the template drops earlier reasoning. The
       template option is #36, and it needs a quality check.
     - It is in `deploy/llama-server.env.example`, and on the live service since #34.
+  - **Pre-warm the next turn: ship `tools/prewarm.py` in front of the live service** (#37,
+    `docs/bench/phase1.md`, "Pre-warming turn 2"). Deploying it is its own ticket.
+    - What it does: when a response ends a turn, the proxy prefills the next prompt (the
+      request's messages, the answer as OpenCode resends it, cut before the new user message)
+      while the user reads. It uses `/apply-template` and `/completion` with `n_predict: 0`.
+    - The prompt format is unchanged, so no quality gate is needed and context use doesn't grow.
+    - Offline check: the pre-warm prompt shares all 21 345 tokens before request 28's new user
+      message (21 374 tokens in all).
+    - Replay of the Phase 1 live recording, with the live 275 s reading gap: request 28 goes
+      81.6 → 3.1 s (cached 9 643 → 21 341, 29 new tokens), and session TTFT 318 → 240 s.
+      Nothing else changes, and nothing spills.
+    - If turn 2 arrives 10 s in, it waits for the pre-warm and reuses it: 72.0 s, still
+      better than today.
+    - Compaction is unchanged (6.5 s). A request that doesn't continue the pre-warmed messages
+      cancels it first, and costs at most the prefill batch in progress (~4.4 s).
+    - This makes the template option (#36) unnecessary whenever the user takes longer than
+      the pre-warm (~80 s here) to reply. #36 would only help faster replies, at the cost of
+      a quality gate and more context.
   - `--cache-ram` ≈ 32 GB.
 - Small-batch prefill (#13, `docs/bench/phase1.md`):
   - **`--load-mode none`** keeps the CPU experts in a pinned `Vulkan_Host` buffer (6.2 GB)
@@ -256,7 +274,9 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      Reproduced in a replay (#32, `docs/bench/phase1.md`, "Root cause"): the prompt diverges at
      token 11 692 (the end of request 1), and the 32-checkpoint cap had evicted every checkpoint
      at or before it by request 20 of turn 1. `--ctx-checkpoints 64` (#33) keeps one, which
-     brings that request to 81 s in the replay; the rest needs the template option (#36).
+     brings that request to 81 s in the replay. Pre-warming the next turn while the user
+     reads (#37, `tools/prewarm.py`) brings it to 3.1 s with the live reading gap, without
+     changing the template; deploying it is a separate ticket.
    - Summary posted on #2; #2 and #16 closed 2026-12-11. No step needed code. The follow-ups are linked from
      #3–#8 and #23.
 2. **Infrastructure**

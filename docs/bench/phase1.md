@@ -941,6 +941,134 @@ config on the same file:
   doing: #36 (render earlier reasoning in the pinned template) takes that on, with a quality
   check.
 
+#### Pre-warming turn 2 while the user reads (#37)
+
+**Result: ship the pre-warm proxy.** On the Phase 1 live recording, with the live gap between
+turns, request 28 goes from 81.6 s to **3.1 s**, with 21 341 tokens cached and 29 new. Session
+TTFT goes from 318 s to 240 s. The prompt format is unchanged, so no quality gate is needed, and
+the compaction session is unchanged. Deploying it in front of the live service is a separate
+ticket.
+
+**The idea.** Once turn 1's final answer arrives, everything in turn 2's prompt except the new
+user message is fixed, and the server sits idle while the user reads. `tools/prewarm.py` is
+`tools/recproxy.py` with an observer. When a streamed chat completion ends a turn
+(finish_reason `stop`, some content, no tool calls, a request with `tools`), it:
+1. builds the next prompt: the request's messages, the answer as `{role: assistant, content}`
+   (byte for byte), and a placeholder user message;
+2. renders it with `/apply-template` and cuts it just before the placeholder's
+   `<|start|>user`;
+3. prefills it with `POST /completion` (`n_predict: 0`, `cache_prompt: true`).
+
+The client's traffic passes through unchanged and never waits on the proxy. With
+`--parallel 1`, a request that arrives during a pre-warm queues behind it on the server:
+- If its messages start with exactly the pre-warmed messages, it waits, then reuses the
+  prefill.
+- If not (a compaction, a retry, an edited message), the proxy cancels the pre-warm by closing
+  its connection, then forwards the request.
+- A request that arrives before the pre-warm is sent cancels it before it starts.
+
+Pre-warm failures are logged and never fail a request.
+
+**Feasibility (offline, read-only against the service).** The pre-warm prompt was built from
+request 27's messages plus turn 1's answer, then tokenized with the service's `/tokenize`.
+- Request 28 renders to 21 374 tokens, the recorded `prompt_n`. Its new user message starts
+  at token 21 345.
+- The pre-warm prompt is 21 345 tokens and shares all of them with request 28. So it covers
+  everything up to the new user message, and only the 29 tokens of the user message and the
+  generation prompt are left.
+- For comparison, request 27's own prompt shares only 11 692 tokens with request 28 (#32).
+
+How OpenCode sent the answer back:
+- Request 28's messages are request 27's 54 messages plus 2: the answer, and the new user
+  message.
+- The answer is `{role, content}` only, with no `reasoning_content`. The tool-call messages
+  before it keep theirs.
+- The recording has no response bodies, so the answer can't be compared byte for byte with
+  what was streamed. The token counts match exactly, though: the content is 52 tokens, the
+  same as request 27's 52 streamed chunks. Request 27's `predicted_n` is 56, which is those 52
+  plus the 4 control tokens of a final-channel message. So the model wrote no reasoning, and
+  OpenCode resent the streamed content unchanged.
+
+What matters for the prefix:
+- **Reasoning doesn't.** Adding a `reasoning_content` to the answer still gives 21 345 shared
+  tokens, because the template drops a non-last final answer's reasoning.
+- **Whitespace does.** One trailing newline on the answer breaks the match at 21 343. So the
+  proxy joins the streamed content exactly as sent, and its tests pin that.
+
+**`n_predict: 0` on the live build.** It isn't "generate nothing". llama-server samples one
+token (`tokens_predicted` 1, `stop_type` limit), which costs about 0.2 s. It does leave the
+prompt cached, in the slot and in `--cache-ram`. On a 2 703-token synthetic prompt, a
+follow-up request reused all 2 703 tokens, and so did one made after another prompt had
+evicted it from the slot. The pre-warm below likewise logged `predicted_n` 1. Using
+`n_predict: 1` would behave the same, so the proxy sends 0.
+
+**Cancelling works, at the cost of the batch in progress.** A synthetic long prefill had its
+connection closed after 3 s. A tiny request sent right after it finished 4.9 s after the close,
+0.5 s of that its own prompt. So llama-server dropped the task at its next check, after about
+4.4 s (the 2048-token batch it was on).
+
+**Replay method.** `tools/config_ab.py` on the live service config (`--ctx-checkpoints 64`),
+Phase 1 live recording, with two new options:
+- **`--turn-gap S`:**
+  - The request that ended a user turn (request 27, found by `replay.turn_ends()`) is replayed
+    uncapped, with the recorded request's sampling settings (no temperature is set, so the
+    server defaults apply) and a fixed `seed` (37).
+  - Requests 28–31 resend the answer the replay produced, as OpenCode would, in place of the
+    recorded one.
+  - The replay waits S seconds before request 28.
+  - Everything else is capped at 8 tokens, as before.
+- **`--prewarm`:** replays through `tools/prewarm.py` and logs its pre-warms.
+
+The no-proxy baseline uses the same substituted-answer replay, so the comparison is like for
+like. The replayed answer is the same in every run: 238 characters, 48 streamed chunks
+(`predicted_n` 52), against the recorded 264 characters and 52 chunks. The gap is the live one:
+request 28 arrived 275 s after request 27's answer finished.
+
+| Run | req 28 TTFT | req 28 cached / new | session TTFT | warm-turn median | pre-warm | fdinfo gap |
+|---|--:|--:|--:|--:|---|--:|
+| #33 `--ctx-checkpoints 64` (recorded answer, for reference) | 81.3 s | 9 643 / 11 731 | 318 s | 4.9 s (30) | – | 0 |
+| baseline, no proxy (substituted answer) | 81.6 s | 9 643 / 11 727 | 318 s | 4.9 s (30) | – | 0 |
+| **proxy, 275 s gap (live)** | **3.1 s** | **21 341 / 29** | **240 s** | **4.4 s (30)** | done in 79.0 s: 11 698 prefilled, 9 643 cached | 0 |
+| proxy, 10 s gap (turn 2 arrives mid-pre-warm) | 72.0 s | 21 341 / 29 | 308 s | 4.9 s (30) | done in 79.1 s; request 28 waited for it | 0 |
+| proxy, 0 s gap | 81.5 s | 9 643 / 11 727 | 319 s | 4.9 s (30) | skipped: request 28 arrived 57 ms in, before it was sent | 0 |
+
+- **With the live gap,** request 28 runs at warm-turn speed. The pre-warm resumes from the 9644
+  checkpoint (#33) and prefills the same ~11.7k tokens that request 28 used to (79 s), but in
+  the reading time. Request 28 then prefills 29 tokens.
+- **Turn 2 arriving early** waits for the pre-warm and reuses it: 72.0 s, with the same 21 341
+  cached tokens. That is the pre-warm's remaining time plus the user message, and still 9.6 s
+  better than no proxy. The worst case is no worse than today.
+- **At a 0 s gap** the next request arrives before the pre-warm is sent, so it is skipped and
+  request 28 is exactly the baseline. A person can't reply in 57 ms. This case only shows that
+  the skip path costs nothing.
+- Requests other than 28 are unchanged (same TTFTs within noise). No run spilled: fdinfo gap 0,
+  peak VRAM 7697 MiB, GTT growth 581 MiB in all of them.
+
+**Compaction session** (`compaction-issue33.jsonl`, #33). Run with `--turn-gap 0 --turn-end 11`,
+so the summary request is answered in full as it is live and request 12 follows at once, as
+OpenCode's compaction does:
+
+| Run | req 12 TTFT | req 12 cached / new | session TTFT | warm-turn median | pre-warms | fdinfo gap |
+|---|--:|--:|--:|--:|--:|--:|
+| #33 `--ctx-checkpoints 64` (for reference) | 6.5 s | 11 626 / 349 | 227 s | 6.0 s | – | 0 |
+| baseline, no proxy | 6.5 s | 11 626 / 349 | 226.5 s | 6.0 s | – | 0 |
+| proxy | 6.5 s | 11 626 / 349 | 226.6 s | 6.0 s | 0 | 0 |
+
+No worse. The summary request carries no `tools`, so the proxy doesn't pre-warm after it, and
+nothing else in this session ends a turn. If a turn's final answer triggered a compaction, the
+summary request wouldn't continue the pre-warmed messages, so it would cancel the pre-warm and
+wait at most the batch in progress (~4.4 s, above).
+
+**Limits.**
+- The gain needs the user to take longer than the pre-warm (here 79 s) to read and reply. A
+  faster reply waits for the rest of the pre-warm, which is still no slower than today.
+- `turn_ends()` only sees a turn end when the next recorded request continues it. A request in
+  between (e.g. a title request, which `deploy/opencode.json` turns off) hides it from the
+  replay.
+- The pre-warm prompt matches only while OpenCode keeps resending the streamed content
+  unchanged and the template keeps rendering a non-last final answer without its reasoning.
+  An OpenCode or template change needs the offline check rerun.
+
 ### Code follow-ups (Phase 2–7)
 
 Phase 1 needed no code. The findings that will need code, and where they are linked:
