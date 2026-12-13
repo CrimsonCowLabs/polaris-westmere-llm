@@ -9,8 +9,9 @@ from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_conf
                        failed_result, is_spill, journal_cmd, parse_config, parse_fdinfo,
                        render_table, save_journal,
                        replay_session, restoring, spill_reasons, spilled_mib, summarize,
-                       parse_config_env, with_env_line, with_env_value)
-from test_replay import fake_llama_server, record
+                       parse_config_env, through_prewarm_proxy, Turns, with_env_line,
+                       with_env_value)
+from test_replay import ANSWER, answering_server, fake_llama_server, record, two_turns
 
 ENV = """# /etc/default/llama-server: host-local
 LLAMA_HOST=10.0.0.5            # this host's address
@@ -488,6 +489,78 @@ class ReplayPass(unittest.TestCase):
         served, lines, _ = self.replay(8)
         self.assertEqual([s["body"]["max_tokens"] for s in served], [2, 8])
         self.assertEqual([l.get("abort_capped") for l in lines], [True, None])
+
+
+class TurnReplay(unittest.TestCase):
+    """replay_session() with Turns: the request that ended a user turn is
+    replayed uncapped and seeded, later requests resend the answer it gave,
+    and the user's reading time passes before the next turn."""
+
+    def replay(self, recs, turns, stream=("Fresh", " answer.\n")):
+        with tempfile.TemporaryDirectory() as d, answering_server(list(stream)) as (url, served), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            out = Path(d, "replay.jsonl")
+            rows = replay_session(url, recs, out, 8, "test", turns)
+            lines = [json.loads(l) for l in out.read_text().splitlines()]
+        return served, lines, rows, err.getvalue()
+
+    def test_the_turn_end_is_uncapped_and_seeded_and_the_rest_capped(self):
+        served, lines, _, _ = self.replay(two_turns(), Turns(gap=0, seed=37))
+        self.assertEqual([s["body"].get("max_tokens") for s in served], [8, None, 8, 8])
+        self.assertEqual([s["body"].get("seed") for s in served], [None, 37, None, None])
+        self.assertEqual(lines[1]["turn_answer"], "Fresh answer.\n")
+        self.assertNotIn("turn_answer", lines[0])
+
+    def test_later_requests_resend_the_replayed_answer(self):
+        served, lines, _, _ = self.replay(two_turns(), Turns(gap=0, seed=37))
+        for j in (2, 3):
+            self.assertEqual(served[j]["body"]["messages"][4],
+                             {"role": "assistant", "content": "Fresh answer.\n"})
+            self.assertEqual(lines[j]["request"]["messages"][4]["content"], "Fresh answer.\n")
+
+    def test_the_reading_time_passes_before_the_next_turn(self):
+        served, _, _, _ = self.replay(two_turns(), Turns(gap=0.3, seed=37))
+        self.assertGreaterEqual(served[2]["arrived"] - served[1]["arrived"], 0.3)
+        self.assertLess(served[1]["arrived"] - served[0]["arrived"], 0.3)
+
+    def test_a_turn_end_that_did_not_answer_keeps_the_recorded_answer(self):
+        with tempfile.TemporaryDirectory() as d, \
+                fake_llama_server() as (url, served), \
+                contextlib.redirect_stderr(io.StringIO()) as err:  # stops at "length"
+            replay_session(url, two_turns(), Path(d, "r.jsonl"), 8, "test",
+                           Turns(gap=0, seed=1))
+        self.assertEqual(served[2]["body"]["messages"][4], ANSWER)
+        self.assertIn("did not end its turn", err.getvalue())
+
+    def test_an_extra_turn_end_is_uncapped_with_a_gap_but_changes_nothing_after_it(self):
+        recs = two_turns()
+        served, lines, _, _ = self.replay(recs, Turns(gap=0.3, seed=37, extra=(0,)))
+        self.assertIsNone(served[0]["body"].get("max_tokens"))
+        self.assertGreaterEqual(served[1]["arrived"] - served[0]["arrived"], 0.3)
+        self.assertEqual(served[1]["body"]["messages"], recs[1]["request"]["messages"])
+
+    def test_without_turns_the_replay_is_unchanged(self):
+        served, lines, _, _ = self.replay(two_turns(), None)
+        self.assertEqual([s["body"].get("max_tokens") for s in served], [8] * 4)
+        self.assertEqual(served[2]["body"]["messages"][4], ANSWER)
+        self.assertFalse(any("turn_answer" in l for l in lines))
+
+
+class ThroughPrewarmProxy(unittest.TestCase):
+    def test_replays_through_the_proxy_and_logs_its_prewarms(self):
+        with tempfile.TemporaryDirectory() as d, \
+                answering_server(["Done."]) as (url, served), \
+                contextlib.redirect_stderr(io.StringIO()):
+            log = Path(d, "prewarm.jsonl")
+            with through_prewarm_proxy(url, log) as proxied:
+                self.assertNotEqual(proxied, url)
+                replay_session(proxied, two_turns()[:1], Path(d, "r.jsonl"), 8, "test")
+            events = [json.loads(l)["event"] for l in log.read_text().splitlines()]
+        # The replayed request (which the fake answers in full), then the pre-warm's render.
+        self.assertEqual([s["path"] for s in served],
+                         ["/v1/chat/completions", "/apply-template"])
+        # The fake can't render, so the one pre-warm fails, and is logged.
+        self.assertEqual(events, ["prewarm_failed"])
 
 
 if __name__ == "__main__":

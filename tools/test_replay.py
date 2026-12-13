@@ -5,15 +5,16 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from replay import replay_cap, replay_one, replay_record
+from replay import replay_cap, replay_one, replay_record, turn_ends, with_answer
 
 
 @contextlib.contextmanager
-def fake_llama_server(default_tokens=5, token_delay=0.0):
+def fake_llama_server(default_tokens=5, token_delay=0.0, stream=None):
     """A local stand-in for llama-server's streaming chat endpoint. Each POST
     streams `max_tokens` content chunks (or `default_tokens` without a cap),
-    `token_delay` seconds apart, then a final chunk with timings and [DONE].
-    Yields (url, requests): each request is {"body", "arrived", "tokens"}."""
+    `token_delay` seconds apart, then a final chunk with timings and [DONE];
+    or, given `stream`, exactly those lines.
+    Yields (url, requests): each request is {"path", "body", "arrived", "tokens"}."""
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -21,12 +22,17 @@ def fake_llama_server(default_tokens=5, token_delay=0.0):
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            seen = {"body": body, "arrived": time.monotonic(), "tokens": 0}
+            seen = {"path": self.path, "body": body, "arrived": time.monotonic(),
+                    "tokens": 0}
             requests.append(seen)
             n = body.get("max_tokens", default_tokens)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if stream is not None:
+                for line in stream:
+                    self.wfile.write(line)
+                return
             for _ in range(n):
                 time.sleep(token_delay)
                 self.wfile.write(b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n')
@@ -148,6 +154,104 @@ class ReplayOutput(unittest.TestCase):
         self.assertEqual(set(out), {"path", "request", "metrics"})
         self.assertEqual((out["path"], out["request"]), (rec["path"], rec["request"]))
         self.assertEqual(out["metrics"]["completion_chunks"], 5)
+
+
+def chat(*messages, tools=True):
+    req = {"model": "m", "messages": list(messages)}
+    if tools:
+        req["tools"] = [{"type": "function", "function": {"name": "read"}}]
+    return {"path": "/v1/chat/completions", "status": 200, "request": req,
+            "metrics": {"ttft_ms": 1.0, "completion_chunks": 1, "decode_tps": None,
+                        "server_timings": None}}
+
+
+SYS = {"role": "system", "content": "sys"}
+U1 = {"role": "user", "content": "add a flag"}
+CALL = {"role": "assistant", "content": "", "reasoning_content": "r",
+        "tool_calls": [{"id": "c", "type": "function",
+                        "function": {"name": "read", "arguments": "{}"}}]}
+RESULT = {"role": "tool", "tool_call_id": "c", "content": "file"}
+ANSWER = {"role": "assistant", "content": "Done."}
+U2 = {"role": "user", "content": "now docs"}
+CALL2 = dict(CALL, reasoning_content="r2")
+
+
+def two_turns():
+    """Turn 1 is records 0-1 (1 ends it with ANSWER), turn 2 is records 2-3."""
+    return [chat(SYS, U1), chat(SYS, U1, CALL, RESULT),
+            chat(SYS, U1, CALL, RESULT, ANSWER, U2),
+            chat(SYS, U1, CALL, RESULT, ANSWER, U2, CALL2, RESULT)]
+
+
+class TurnEnds(unittest.TestCase):
+    def test_the_request_whose_answer_the_next_turn_resends_ends_a_turn(self):
+        self.assertEqual(turn_ends(two_turns()), {1: 4})
+
+    def test_a_tool_call_step_does_not(self):
+        self.assertEqual(turn_ends(two_turns()[:2]), {})
+
+    def test_the_last_request_does_not(self):
+        self.assertNotIn(3, turn_ends(two_turns()))
+        self.assertEqual(turn_ends(two_turns()[:3]), {1: 4})
+
+    def test_a_rewritten_history_does_not(self):
+        recs = two_turns()[:2] + [chat(SYS, {"role": "user", "content": "summary"}, U2)]
+        self.assertEqual(turn_ends(recs), {})
+
+    def test_a_non_chat_record_is_skipped(self):
+        recs = two_turns()
+        recs[0] = {"path": "/completion", "request": "text", "metrics": {}}
+        self.assertEqual(turn_ends(recs), {1: 4})
+
+
+class WithAnswer(unittest.TestCase):
+    def test_later_requests_resend_the_new_answer(self):
+        recs = two_turns()
+        out = with_answer(recs, 1, 4, "Done, differently.\n")
+        for j in (2, 3):
+            self.assertEqual(out[j]["request"]["messages"][4],
+                             {"role": "assistant", "content": "Done, differently.\n"})
+            self.assertEqual(out[j]["request"]["messages"][:4], recs[j]["request"]["messages"][:4])
+            self.assertEqual(out[j]["request"]["messages"][5:], recs[j]["request"]["messages"][5:])
+        self.assertEqual(out[:2], recs[:2])
+
+    def test_the_recording_is_not_modified(self):
+        recs = two_turns()
+        before = json.dumps(recs)
+        with_answer(recs, 1, 4, "x")
+        self.assertEqual(json.dumps(recs), before)
+
+    def test_a_later_request_that_no_longer_carries_the_answer_is_left_alone(self):
+        compacted = chat(SYS, {"role": "user", "content": "summary"}, U2, CALL2, RESULT)
+        recs = two_turns() + [compacted]
+        self.assertEqual(with_answer(recs, 1, 4, "x")[4], compacted)
+
+
+def answering_server(content_lines):
+    """A fake llama-server that streams a final answer made of content_lines."""
+    return fake_llama_server(stream=[
+        b'data: ' + json.dumps({"choices": [{"delta": {"content": c}}]}).encode() + b"\n\n"
+        for c in content_lines] + [
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n', b"data: [DONE]\n\n"])
+
+
+class TurnEndReplay(unittest.TestCase):
+    def test_a_turn_end_line_carries_the_answer_as_streamed(self):
+        with answering_server(["Done", ".\n"]) as (url, _):
+            out = replay_record(url, two_turns()[1], turn_end=True)
+        self.assertEqual(out["turn_answer"], "Done.\n")
+
+    def test_a_turn_end_that_called_a_tool_has_no_answer(self):
+        with fake_llama_server() as (url, _):  # stops at "length"
+            out = replay_record(url, two_turns()[1], turn_end=True)
+        self.assertIsNone(out["turn_answer"])
+
+    def test_a_seed_is_sent_when_given(self):
+        with fake_llama_server() as (url, served):
+            replay_record(url, two_turns()[1], seed=37)
+            replay_record(url, two_turns()[1])
+        self.assertEqual(served[0]["body"]["seed"], 37)
+        self.assertNotIn("seed", served[1]["body"])
 
 
 if __name__ == "__main__":

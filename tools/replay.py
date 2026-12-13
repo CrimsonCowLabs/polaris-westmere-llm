@@ -13,6 +13,7 @@ import json
 import time
 import urllib.request
 
+from prewarm import turn_answer
 from recproxy import measure_stream
 
 
@@ -40,14 +41,16 @@ def replay_cap(rec, max_tokens=None):
     return max_tokens, False
 
 
-def replay_one(server, rec, max_tokens=None):
-    """Send rec's request, streamed, capped per replay_cap(); return the
-    recproxy.measure_stream() metrics."""
+def replay_stream(server, rec, max_tokens=None, seed=None):
+    """Send rec's request, streamed, capped per replay_cap() (and with
+    `seed` if given); return (t_request, [(monotonic time, SSE line)])."""
     body = dict(rec["request"])
     body["stream"] = True
     cap, _ = replay_cap(rec, max_tokens)
     if cap is not None:
         body["max_tokens"] = cap
+    if seed is not None:
+        body["seed"] = seed
     req = urllib.request.Request(server.rstrip("/") + rec["path"],
                                  data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -56,17 +59,69 @@ def replay_one(server, rec, max_tokens=None):
     with urllib.request.urlopen(req, timeout=3600) as resp:
         for line in resp:
             events.append((time.monotonic(), line))
+    return t0, events
+
+
+def replay_one(server, rec, max_tokens=None):
+    """Send rec's request, streamed, capped per replay_cap(); return the
+    recproxy.measure_stream() metrics."""
+    t0, events = replay_stream(server, rec, max_tokens)
     return measure_stream(events, t0)
 
 
-def replay_record(server, rec, max_tokens=None):
+def replay_record(server, rec, max_tokens=None, seed=None, turn_end=False):
     """Replay rec and return its line for the replay JSONL: path, request and
     fresh metrics, plus `"abort_capped": true` when the request was capped
-    because the client aborted it in the recording (see replay_cap())."""
+    because the client aborted it in the recording (see replay_cap()). With
+    turn_end, the line also carries `turn_answer`: the final answer the
+    replayed response ended its turn with (prewarm.turn_answer()), or None."""
+    t0, events = replay_stream(server, rec, max_tokens, seed)
     out = {"path": rec["path"], "request": rec["request"],
-           "metrics": replay_one(server, rec, max_tokens)}
+           "metrics": measure_stream(events, t0)}
     if replay_cap(rec, max_tokens)[1]:
         out["abort_capped"] = True
+    if turn_end:
+        out["turn_answer"] = turn_answer(line for _, line in events)
+    return out
+
+
+def _messages(rec):
+    req = rec.get("request")
+    msgs = req.get("messages") if isinstance(req, dict) else None
+    return msgs if isinstance(msgs, list) else None
+
+
+def turn_ends(recs):
+    """{i: k} for each record i (0-based) that ended a user turn: the next
+    record resends i's messages, then a final answer (an assistant message
+    without tool calls) at index k, then a new user message. That answer is
+    what record i's response was."""
+    out = {}
+    for i in range(len(recs) - 1):
+        msgs, nxt = _messages(recs[i]), _messages(recs[i + 1])
+        if msgs is None or nxt is None:
+            continue
+        k = len(msgs)
+        if (len(nxt) > k + 1 and nxt[:k] == msgs and nxt[k].get("role") == "assistant"
+                and not nxt[k].get("tool_calls") and nxt[k + 1].get("role") == "user"):
+            out[i] = k
+    return out
+
+
+def with_answer(recs, i, k, answer):
+    """recs (copied where changed) with record i's turn-ending answer, which
+    the records after it carry as messages[k], replaced by `answer`: what a
+    client resends when the replayed answer differs from the recorded one.
+    A later record whose messages[k] isn't that answer (a rewritten history)
+    is left alone."""
+    original = _messages(recs[i + 1])[k]
+    out = list(recs)
+    for j in range(i + 1, len(recs)):
+        msgs = _messages(recs[j])
+        if msgs is not None and len(msgs) > k and msgs[k] == original:
+            new = list(msgs)
+            new[k] = {"role": "assistant", "content": answer}
+            out[j] = dict(recs[j], request=dict(recs[j]["request"], messages=new))
     return out
 
 

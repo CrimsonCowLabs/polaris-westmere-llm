@@ -31,7 +31,10 @@ import time
 import urllib.request
 from pathlib import Path
 
-from replay import replay_record
+from dataclasses import dataclass
+
+from prewarm import Prewarmer, json_line_log, make_prewarm_proxy
+from replay import replay_record, turn_ends, with_answer
 from session_report import median, rows as report_rows
 
 
@@ -471,21 +474,76 @@ class MemSampler:
             pass
 
 
-def replay_session(server, recs, out_path, max_tokens, label):
+@dataclass(frozen=True)
+class Turns:
+    """How replay_session() plays user turns (#37). Each request that ended a
+    user turn (replay.turn_ends(), plus the 0-based indices in `extra`) is
+    replayed uncapped with `seed`, so it gives a whole answer, and the next
+    request waits `gap` seconds (the user reading it). The requests after an
+    auto-detected turn end resend the answer the replay got, as the client
+    would, instead of the recorded one; an `extra` turn end (e.g. a compaction
+    summary, which the next request doesn't resend) changes nothing after it."""
+    gap: float
+    seed: int
+    extra: tuple = ()
+
+
+def replay_session(server, recs, out_path, max_tokens, label, turns=None):
     """Replay recs into out_path; return its session_report.rows(), each with
-    `abort_capped` (True if capped because the client aborted it)."""
+    `abort_capped` (True if capped because the client aborted it). With
+    `turns` (a Turns), user turns are played as Turns describes."""
     capped = []
+    ends = turn_ends(recs) if turns else {}
+    stops = set(ends) | set(turns.extra if turns else ())
     with open(out_path, "w") as out:
-        for i, rec in enumerate(recs, 1):
-            line = replay_record(server, rec, max_tokens)
+        for i in range(len(recs)):
+            rec = recs[i]
+            if i in stops:
+                line = replay_record(server, rec, None, seed=turns.seed, turn_end=True)
+                answer = line["turn_answer"]
+                if i in ends and answer is not None:
+                    recs = with_answer(recs, i, ends[i], answer)
+                elif i in ends:
+                    print(f"  {label} {i + 1}: did not end its turn; later requests keep "
+                          f"the recorded answer", file=sys.stderr, flush=True)
+            else:
+                line = replay_record(server, rec, max_tokens)
             capped.append(bool(line.get("abort_capped")))
             m = line["metrics"]
             out.write(json.dumps(line) + "\n")
             out.flush()
-            print(f"  {label} {i}/{len(recs)} ttft {(m['ttft_ms'] or 0) / 1000:.1f} s"
-                  + (" (capped: client aborted)" if line.get("abort_capped") else ""),
+            print(f"  {label} {i + 1}/{len(recs)} ttft {(m['ttft_ms'] or 0) / 1000:.1f} s"
+                  + (" (capped: client aborted)" if line.get("abort_capped") else "")
+                  + (f" (turn end, {m['completion_chunks']} chunks)" if i in stops else ""),
                   file=sys.stderr, flush=True)
+            if i in stops:
+                time.sleep(turns.gap)
     return [{**r, "abort_capped": c} for r, c in zip(report_rows(out_path), capped)]
+
+
+# How long a replay waits for the last pre-warm before stopping the proxy.
+PREWARM_DRAIN_S = 600
+
+
+@contextlib.contextmanager
+def through_prewarm_proxy(server, log_path):
+    """Run a pre-warm proxy (tools/prewarm.py, not recording) in front of
+    `server` on a free local port; yield its URL. Its pre-warm events go to
+    log_path as JSON lines."""
+    with open(log_path, "a") as log:
+        prewarmer = Prewarmer(server, json_line_log(log))
+        proxy = make_prewarm_proxy(("127.0.0.1", 0), server, None, prewarmer)
+        thread = threading.Thread(target=proxy.serve_forever, args=(0.05,), daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{proxy.server_address[1]}"
+        finally:
+            if not prewarmer.wait_idle(PREWARM_DRAIN_S):
+                print("  warning: a pre-warm was still running when the replay ended",
+                      file=sys.stderr, flush=True)
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join()
 
 
 def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a):
@@ -500,8 +558,12 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
             time.sleep(2)  # let load-time staging buffers go before taking the GTT level
             mem.mark_startup()
             server = service.server_url()
-            rows = replay_session(server, recs, out_dir / f"replay-{name}.jsonl",
-                                  a.max_tokens, "capped")
+            turns = (Turns(a.turn_gap, a.turn_seed, tuple(n - 1 for n in a.turn_end))
+                     if a.turn_gap is not None else None)
+            with (through_prewarm_proxy(server, out_dir / f"prewarm-{name}.jsonl")
+                  if a.prewarm else contextlib.nullcontext(server)) as target:
+                rows = replay_session(target, recs, out_dir / f"replay-{name}.jsonl",
+                                      a.max_tokens, "capped", turns)
             decode = None
             if a.decode_pass:
                 decode = summarize(replay_session(
@@ -548,6 +610,18 @@ def main(argv=None):
                     help="also replay uncapped and report the decode rate (slow)")
     ap.add_argument("--decode-requests", type=int, default=0,
                     help="limit the uncapped pass to the first N requests (0 = all)")
+    ap.add_argument("--turn-gap", type=float, default=None, metavar="SECONDS",
+                    help="play user turns: replay each request that ended one uncapped "
+                         "(seeded), resend its answer in later requests, and wait SECONDS "
+                         "(the user reading it) before the next turn (#37)")
+    ap.add_argument("--turn-seed", type=int, default=37,
+                    help="sampling seed for turn-ending requests with --turn-gap (default 37)")
+    ap.add_argument("--turn-end", type=int, action="append", default=[], metavar="N",
+                    help="also treat request N (1-based) as a turn end with --turn-gap, "
+                         "e.g. a compaction summary; repeatable")
+    ap.add_argument("--prewarm", action="store_true",
+                    help="replay through a pre-warm proxy (tools/prewarm.py); its log "
+                         "goes to prewarm-NAME.jsonl in --out")
     ap.add_argument("--journal", action="store_true",
                     help="save each config's service log to journal-NAME.log in --out "
                          "(add -lv 4 to a config for checkpoint traces; "
@@ -560,6 +634,8 @@ def main(argv=None):
     names = [n for n, _ in a.config]
     if len(set(names)) != len(names):
         ap.error("config names must be unique")
+    if a.turn_end and a.turn_gap is None:
+        ap.error("--turn-end needs --turn-gap")
     try:
         envs = env_by_config(names, a.config_env)
     except ValueError as e:
