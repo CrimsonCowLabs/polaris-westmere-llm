@@ -1,0 +1,18 @@
+{
+  "schema": "pwl-kernel-bench/1",
+  "host": "ubuntu-macpro",
+  "cpu_model": "Intel(R) Xeon(R) CPU E5645 @ 2.40GHz",
+  "cpu": 23,
+  "governor": "schedutil",
+  "processes": 5,
+  "git_sha": "acca9eb",
+  "date": "2026-12-13T20:00:01Z",
+  "results": [
+    {"kernel": "mxfp4_q8_0", "impl": "rust", "working_set": "in-cache", "working_set_bytes": 15300, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 505, "ns_per_block": {"median": 7.3177424108458595, "q1": 7.312536840554082, "q3": 7.318792366637195, "min": 7.2894783377542, "max": 10.850217359269083}, "process_medians": {"min": 7.303901414677277, "max": 7.318567639257294}, "gb_per_s": {"median": 6.969362562477093, "q1": 6.968362735973237, "q3": 6.974323837544681}, "weight_gb_per_s": 2.323120854159031},
+    {"kernel": "mxfp4_q8_0", "impl": "scalar", "working_set": "in-cache", "working_set_bytes": 15300, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 505, "ns_per_block": {"median": 40.37379899793693, "q1": 40.316486147951665, "q3": 40.39090406719717, "min": 40.27788093132921, "max": 44.04094827586207}, "process_medians": {"min": 40.29768641320366, "max": 40.39408340701444}, "gb_per_s": {"median": 1.263195469978093, "q1": 1.2626605216647984, "q3": 1.2649911952356772}, "weight_gb_per_s": 0.42106515665936434},
+    {"kernel": "mxfp4_q8_0", "impl": "ggml", "working_set": "in-cache", "working_set_bytes": 15300, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 505, "ns_per_block": {"median": 39.80395299145299, "q1": 39.74391025641026, "q3": 39.81800766283525, "min": 39.673309018567636, "max": 43.669949160035365}, "process_medians": {"min": 39.701842027704096, "max": 39.80940539345712}, "gb_per_s": {"median": 1.2812797766832635, "q1": 1.2808275198460428, "q3": 1.2832154579398551}, "weight_gb_per_s": 0.4270932588944211},
+    {"kernel": "mxfp4_q8_0", "impl": "rust", "working_set": "streamed", "working_set_bytes": 67113450, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 75, "ns_per_block": {"median": 7.5505766692758005, "q1": 7.547687496675254, "q3": 7.557261751868824, "min": 7.543796467283233, "max": 7.792185010398539}, "process_medians": {"min": 7.548284684383447, "max": 7.5571947503210755}, "gb_per_s": {"median": 6.7544509822044585, "q1": 6.748476058459705, "q3": 6.75703651250339}, "weight_gb_per_s": 2.2514836607348196},
+    {"kernel": "mxfp4_q8_0", "impl": "scalar", "working_set": "streamed", "working_set_bytes": 67113450, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 75, "ns_per_block": {"median": 41.29712463301137, "q1": 41.2362005942746, "q3": 41.319876661423066, "min": 41.19345411343907, "max": 41.54910263522534}, "process_medians": {"min": 41.223586824633266, "max": 41.3200472683887}, "gb_per_s": {"median": 1.2349528073252953, "q1": 1.2342728033265031, "q3": 1.2367773767955006}, "weight_gb_per_s": 0.4116509357750984},
+    {"kernel": "mxfp4_q8_0", "impl": "ggml", "working_set": "streamed", "working_set_bytes": 67113450, "row_blocks": 90, "bytes_per_block": 51, "weight_bytes_per_block": 17, "samples": 75, "ns_per_block": {"median": 40.531541390237784, "q1": 40.524056088781485, "q3": 40.544246606225954, "min": 40.50965024938761, "max": 40.76450868486981}, "process_medians": {"min": 40.526955647255214, "max": 40.54157794344512}, "gb_per_s": {"median": 1.258279311634657, "q1": 1.2578850088231375, "q3": 1.2585117316062207}, "weight_gb_per_s": 0.41942643721155226}
+  ]
+}

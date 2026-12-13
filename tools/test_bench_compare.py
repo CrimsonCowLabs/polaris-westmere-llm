@@ -63,6 +63,18 @@ class Baseline(unittest.TestCase):
                           for w in ("in-cache", "streamed")})
         self.assertTrue(all(c["speedup"] == 1.0 and c["within_spread"] for c in rows))
 
+    def test_the_phase3_baseline_has_the_ssse3_kernel_beside_the_scalar_port_and_ggml(self):
+        new = load(self.PATH.with_name("phase3-kernels.json"))
+        rows = {c["key"]: c for c in compare(load(self.PATH), new)}
+        self.assertEqual(set(rows), {("mxfp4_q8_0", i, w) for i in ("rust", "scalar", "ggml")
+                                     for w in ("in-cache", "streamed")})
+        # The export ("rust") is the SSSE3 kernel now: faster than Phase 2's scalar export
+        # outside the spread, on both working sets.
+        for ws in ("in-cache", "streamed"):
+            c = rows[("mxfp4_q8_0", "rust", ws)]
+            self.assertGreater(c["speedup"], 1.0)
+            self.assertFalse(c["within_spread"])
+
 
 class Main(unittest.TestCase):
     def run_main(self, *docs):

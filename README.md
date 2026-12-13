@@ -110,9 +110,21 @@ staticlib, `libpwl_kernels.a`, and `scripts/build-kernels.sh` prelinks from it t
 llama.cpp patch set links, `pwl_kernels.o` (see "Patched build"). Each kernel is exported over
 the C ABI with the signature of the ggml-cpu slot it replaces (`kernels/include/pwl_kernels.h`):
 
-| Export | Replaces | Signature |
-|---|---|---|
-| `pwl_vec_dot_mxfp4_q8_0` | `ggml_vec_dot_mxfp4_q8_0` | `ggml_vec_dot_t` |
+| Export | Replaces | Signature | Runs |
+|---|---|---|---|
+| `pwl_vec_dot_mxfp4_q8_0` | `ggml_vec_dot_mxfp4_q8_0` | `ggml_vec_dot_t` | SSSE3 kernel (`mxfp4::vec_dot_ssse3`), bit-identical to stock |
+
+**CPU requirement: SSSE3.** The crate builds for baseline x86-64 and enables SIMD per function
+with `#[target_feature(enable = "ssse3")]`. Nothing checks the CPU at run time: the crate is
+linked only into the host-only patched build, which is compiled for SSE4.2 (`GGML_SSE42=ON`)
+and so already needs SSSE3 (see `# Safety` on `vec_dot` in `kernels/src/mxfp4.rs`). Nothing
+past SSSE3 is used, and `build-kernels.sh`'s guard rejects AVX and newer. On a non-x86_64
+target the export falls back to the scalar port.
+
+The crate keeps each kernel's **scalar port** as an internal reference
+(`pwl_kernels::reference::*`, ordinary Rust symbols, not exported to C): the differential
+tests check the SIMD export against both ggml and the port, and the microbenchmark times all
+three.
 
 `kernels/difftest/` (`pwl-difftest`) is test-only. Its `build.rs` compiles ggml's own quants
 sources from the submodule (`ggml-cpu/quants.c`, `ggml-cpu/arch/x86/quants.c`,
@@ -136,8 +148,8 @@ data. A failure prints the seed and the first differing rows.
 
 ### Microbenchmark
 
-`kernels/difftest/benches/kernels.rs` times each kernel against its ggml reference, on the same
-blocks, with the same reference build as the differential tests. On the Mac Pro, from the repo
+`kernels/difftest/benches/kernels.rs` times each kernel's export (impl `rust`) and its internal
+references (`scalar`, the scalar port) against its ggml reference (`ggml`), on the same blocks, with the same reference build as the differential tests. On the Mac Pro, from the repo
 root:
 
 ```sh
@@ -151,29 +163,32 @@ python3 tools/bench_compare.py bench-results/kernels/run1.json bench-results/ker
   two working sets. **in-cache** is 12 KiB of weight rows (8 MXFP4 rows) that stay in L1,
   which gives the compute ceiling. **streamed** is 64 MiB of weight rows, several times the
   L3, read once per pass, as in decode. Both sets multiply a single activation row, as decode
-  does, so the activations stay in cache. The harness checks that kernel and reference agree
-  bit for bit on the data, warms up, then takes 101 in-cache and 15 streamed samples per
-  implementation, interleaved (kernel, reference, reference, kernel, ...). It does all of that
-  in 5 child processes in turn and pools the samples (about 35 s in all). A process's
+  does, so the activations stay in cache. The harness checks that every implementation agrees
+  with the reference bit for bit on the data, warms up, then takes 101 in-cache and 15
+  streamed samples per implementation, interleaved: forwards, then backwards, rotating by one
+  every two samples (rust scalar ggml, ggml scalar rust, scalar ggml rust, ...). It does all
+  of that in 5 child processes in turn and pools the samples (about a minute in all). A process's
   address-space layout moves a median by more than one process's IQR, so the **spread** to
   compare runs by is the range of the 5 process medians. It prints the median ns per weight
   block with that range, the IQR and min–max, and GB/s. **GB/s** counts the weight
   plus activation bytes the kernel reads per block (51 for MXFP4 × Q8_0). **weights only**
   counts the weight bytes (17), which in the streamed set are the only bytes that come from
-  RAM. Compare that number with the memory system: decode on this host is memory-bound at
-  about 21 GB/s across both sockets, and one core's share is far lower.
+  RAM. Compare that number with one core's share of the memory system: STREAM gives about
+  21.5 GB/s across both sockets, so about 1.8 GB/s per decode core (12 threads).
 - The results file is JSON (`pwl-kernel-bench/1`), with one line per kernel × implementation
   × working set, and records the host, CPU, governor, git sha and date. `--out` paths are
   relative to the repo root, and the default is `bench-results/kernels/<UTC date>.json`. Set
   `PWL_BENCH_GIT_SHA` when running from a copy without `.git`. `tools/bench_compare.py OLD NEW`
   prints the speed-up per row (old / new median) and whether the two runs' process-median
-  ranges overlap. The Phase 2 scalar baseline is `docs/bench/phase2-kernels.json`.
+  ranges overlap. The Phase 2 scalar baseline is `docs/bench/phase2-kernels.json`; the Phase 3
+  SSSE3 baseline, the one to compare a new kernel run with, is `docs/bench/phase3-kernels.json`
+  (`docs/bench/phase3.md`).
 
 Adding a kernel needs no harness change: export it from `kernels/src/lib.rs` (plus its line in
 `pwl_kernels.h`), declare its ggml reference in `kernels/difftest/src/ggml_ref.rs`, add a test
 in `kernels/difftest/tests/` that calls `check_vec_dot` or `check_quantize_row`, and add one
-line to `kernels/difftest/benches/kernels.rs` with the same pair (`b.vec_dot::<X, Y>(name,
-kernel, reference)`). A new block type also needs a `Block` impl (random blocks + edge cases)
+line to `kernels/difftest/benches/kernels.rs` with the same implementations
+(`b.vec_dot::<X, Y>(name, &[("rust", export), ("scalar", port)], reference)`). A new block type also needs a `Block` impl (random blocks + edge cases)
 in `kernels/difftest/src/blocks.rs`, which both the tests and the benchmark use.
 
 ### Syncing a MacBook working copy to the Mac Pro
@@ -226,8 +241,8 @@ LLAMA_BIN=/home/aaron/src/pwl-deploy/build/llama-stock/bin/llama-server
 Don't build into `~/src/pwl-deploy` for experiments, and don't point the service at a working
 copy or a scratch clone. The binaries in a CMake build dir find their `libggml*.so` and
 `libllama.so` through an absolute RPATH into that same dir, so the build can't be moved or
-renamed once built. The patched build isn't deployed: the scalar Rust kernel brings no
-speed-up (#30).
+renamed once built. The patched build isn't deployed: the scalar Rust kernel brought no
+speed-up (#30), and the SSSE3 kernel (#39) waits for the Phase 3 gate (KL gate and decode A/B).
 
 `deploy/install-llama-server.sh` installs the unit and the chat template, restarts the service
 and waits for `/health` (`HEALTH_TIMEOUT`, default 300 s). It exits non-zero, with the reason

@@ -1,7 +1,8 @@
 # Mac Pro 5,1 local LLM — plan
 
 Status: agreed 2026-12-09. Host installed 2026-12-10. Phases 0 and 1 are done. Phase 2's
-pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3 is next.
+pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3 is in progress: the
+SSSE3 MXFP4 vec_dot is in the crate (#39), and its gate is next.
 
 ## Goal
 
@@ -330,7 +331,15 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      median 6.9 s, cold turn 56 s, no spill (fdinfo gap 0). Decode is at parity within noise
      over an interleaved repeat (3-request medians 4.45–4.48 stock, 4.47–4.54 patched).
      Phase 3's SSSE3 kernel plugs into this pipeline. Host sync from a worktree: #31.
-3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path, currently scalar.
+3. **MXFP4 × Q8_0 SSSE3 vec_dot**: the decode hot path.
+   - Kernel done (#39, `docs/bench/phase3.md`): `pwl_vec_dot_mxfp4_q8_0` runs an SSSE3 kernel
+     (pshufb kvalue lookup, pabsb/psignb sign trick, pmaddubsw, pmaddwd; per-block float step
+     scalar and in order, 4-block unroll, prefetch 1 KiB ahead). It is bit-identical to ggml and
+     to the scalar port, which stays as an internal reference. Microbenchmark (baseline
+     `docs/bench/phase3-kernels.json`): 7.32 ns/block in cache and 7.55 streamed, 5.4–5.5× the
+     Phase 2 baseline, and 2.25 GB/s weights-only per core against a ~1.8 GB/s per-core share
+     of STREAM. Next: the gate (KL gate, decode A/B). Computing the scales in SIMD would save
+     another ~14% in cache, if decode shows the kernel still limits it.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
 5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.
 6. **SSSE3 weight repack + medium-batch GEMM tile** for CPU-side batches.
