@@ -86,6 +86,14 @@ class Main(unittest.TestCase):
         [line] = [l for l in out.splitlines() if l.startswith("mxfp4_q8_0")]
         self.assertEqual(line.split()[:6], ["mxfp4_q8_0", "rust", "streamed", "40.00", "20.00", "2.000x"])
 
+    def test_a_long_implementation_name_keeps_its_columns_apart(self):
+        # Phase 3 times the scalar port beside the export ("rust") and ggml.
+        code, out, _ = self.run_main(results(row(impl="scalar", median=40.0)),
+                                     results(row(impl="scalar", median=40.0)))
+        self.assertEqual(code, 0)
+        [line] = [l for l in out.splitlines() if l.startswith("mxfp4_q8_0")]
+        self.assertEqual(line.split()[:3], ["mxfp4_q8_0", "scalar", "streamed"])
+
     def test_a_file_that_is_not_a_results_file_exits_2(self):
         code, _, err = self.run_main({"results": []}, results(row()))
         self.assertEqual(code, 2)

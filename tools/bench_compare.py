@@ -85,13 +85,13 @@ def main(argv=None):
     old, new = docs
     print(f"old: {argv[0]} ({_describe(old)})")
     print(f"new: {argv[1]} ({_describe(new)})")
-    print(f"{'kernel':<14}{'impl':<6}{'working set':<13}{'old ns/blk':>11}{'new ns/blk':>11}"
+    print(f"{'kernel':<14}{'impl':<8}{'working set':<13}{'old ns/blk':>11}{'new ns/blk':>11}"
           f"{'speed-up':>10}  within spread")
     for c in compare(old, new):
         kernel, impl, ws = c["key"]
         spread = {None: "-", True: "yes", False: "no"}[c["within_spread"]]
         speedup = "-" if c["speedup"] is None else f"{c['speedup']:.3f}x"
-        print(f"{kernel:<14}{impl:<6}{ws:<13}{_num(c['old'], '.2f'):>11}{_num(c['new'], '.2f'):>11}"
+        print(f"{kernel:<14}{impl:<8}{ws:<13}{_num(c['old'], '.2f'):>11}{_num(c['new'], '.2f'):>11}"
               f"{speedup:>10}  {spread}")
     return 0
 

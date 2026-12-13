@@ -1,17 +1,18 @@
-//! Microbenchmark harness: times a kernel against its ggml reference on the same blocks and
-//! writes a results file a later run can be compared with (`tools/bench_compare.py`).
+//! Microbenchmark harness: times a kernel's implementations (the export, plus any internal
+//! reference such as a scalar port) against its ggml reference on the same blocks and writes
+//! a results file a later run can be compared with (`tools/bench_compare.py`).
 //!
 //! The kernels are registered in `benches/kernels.rs`, one line each, with the same
-//! kernel/reference pairs as the differential tests; [`run`] does the rest:
+//! implementations and reference as the differential tests; [`run`] does the rest:
 //!
 //! ```sh
 //! cargo bench -p pwl-difftest --bench kernels -- [--cpu N] [--out FILE]
 //! ```
 //!
-//! For each kernel it times both implementations single-threaded, pinned to one CPU, on two
+//! For each kernel it times every implementation single-threaded, pinned to one CPU, on two
 //! working sets ([`WorkingSet`]) of gpt-oss-20b rows ([`ROW_BLOCKS`] blocks): warm-up first,
-//! then many samples taken alternately (kernel, reference, reference, kernel, ...) so drift
-//! hits both equally. It does that in [`PROCESSES`] child processes, one after another, and
+//! then many samples taken in turn, forwards then backwards (A, B, C, C, B, A, ...), so drift
+//! hits them all equally. It does that in [`PROCESSES`] child processes, one after another, and
 //! pools their samples. It reports ns per weight block and GB/s, the weight and activation
 //! bytes the kernel reads per second ([`bytes_per_block`]): the median, the range of the
 //! processes' medians (the spread two runs are compared by), and quartiles and min-max.
@@ -99,7 +100,8 @@ pub struct Meta {
 #[derive(Clone, Debug)]
 pub struct Measurement {
     pub kernel: String,
-    /// "rust" (the pwl-kernels export) or "ggml" (its reference).
+    /// "rust" (the pwl-kernels export), another of the crate's implementations ("scalar",
+    /// its scalar port) or "ggml" (the reference).
     pub imp: String,
     pub working_set: WorkingSet,
     /// Weights and activations, in bytes.
@@ -383,8 +385,9 @@ impl Bench {
         self.sampled.iter().map(|(m, ns)| sample_line(m, ns) + "\n").collect()
     }
 
-    /// Time a `ggml_vec_dot_t` over X × Y blocks (the kernel) against its ggml reference.
-    pub fn vec_dot<X: Block, Y: Block>(&mut self, kernel: &str, rust: VecDotFn, reference: VecDotFn) {
+    /// Time a `ggml_vec_dot_t` over X × Y blocks: each of the crate's implementations in
+    /// `rust`, under its own "impl" name, against the ggml reference (impl "ggml").
+    pub fn vec_dot<X: Block, Y: Block>(&mut self, kernel: &str, rust: &[(&str, VecDotFn)], reference: VecDotFn) {
         ggml_ref::init();
         let mut rng = Rng(Rng::DEFAULT_SEED);
         let row_bytes = ROW_BLOCKS * size_of::<X>();
@@ -392,47 +395,48 @@ impl Bench {
             (WorkingSet::InCache, (self.cfg.in_cache_bytes / row_bytes).max(1), self.cfg.in_cache_samples),
             (WorkingSet::Streamed, self.cfg.streamed_bytes.div_ceil(row_bytes), self.cfg.streamed_samples),
         ];
+        let imps: Vec<(&str, VecDotFn)> = rust.iter().copied().chain([("ggml", reference)]).collect();
         for (ws, rows, samples) in sets {
             let data = VecDotData::<X, Y>::new(&mut rng, rows);
-            // Time the pair the differential tests check, or the numbers mean nothing.
+            // Time what the differential tests check, or the numbers mean nothing.
             for row in 0..rows.min(64) {
-                let (k, r) = (data.call(rust, row), data.call(reference, row));
-                assert!(k == r, "{kernel}: kernel {k:#010x} != reference {r:#010x} on row {row}: run cargo test");
+                let r = data.call(reference, row);
+                for &(imp, f) in rust {
+                    let k = data.call(f, row);
+                    assert!(k == r, "{kernel} ({imp}): {k:#010x} != reference {r:#010x} on row {row}: run cargo test");
+                }
             }
             let reps = match ws {
                 WorkingSet::InCache => {
                     // Warm up (clocks, caches, branch predictors), then size a sample so the
-                    // faster of the two takes at least in_cache_sample_time.
+                    // fastest implementation takes at least in_cache_sample_time.
                     let warm = Instant::now();
                     while warm.elapsed() < Duration::from_millis(200) {
-                        data.time(rust, 16);
-                        data.time(reference, 16);
+                        for &(_, f) in &imps {
+                            data.time(f, 16);
+                        }
                     }
-                    let fastest = data.time(rust, 64).min(data.time(reference, 64));
+                    let fastest = imps.iter().map(|&(_, f)| data.time(f, 64)).fold(f64::INFINITY, f64::min);
                     let per_pass = fastest * (rows * ROW_BLOCKS) as f64;
                     ((self.cfg.in_cache_sample_time.as_nanos() as f64 / per_pass).ceil() as usize).max(1)
                 }
                 WorkingSet::Streamed => {
                     for _ in 0..2 {
-                        data.time(rust, 1);
-                        data.time(reference, 1);
+                        for &(_, f) in &imps {
+                            data.time(f, 1);
+                        }
                     }
                     1
                 }
             };
-            let (mut rust_ns, mut ggml_ns) = (Vec::with_capacity(samples), Vec::with_capacity(samples));
+            let mut ns: Vec<Vec<f64>> = vec![Vec::with_capacity(samples); imps.len()];
             for i in 0..samples {
-                // Interleaved, ABBA: each goes first half the time, so drift and any
-                // first-of-the-pair effect hit both equally.
-                if i % 2 == 0 {
-                    rust_ns.push(data.time(rust, reps));
-                    ggml_ns.push(data.time(reference, reps));
-                } else {
-                    ggml_ns.push(data.time(reference, reps));
-                    rust_ns.push(data.time(rust, reps));
+                for slot in 0..imps.len() {
+                    let j = sample_order(imps.len(), i, slot);
+                    ns[j].push(data.time(imps[j].1, reps));
                 }
             }
-            for (imp, ns) in [("rust", rust_ns), ("ggml", ggml_ns)] {
+            for (&(imp, _), ns) in imps.iter().zip(ns) {
                 let m = Measurement {
                     kernel: kernel.into(),
                     imp: imp.into(),
@@ -451,22 +455,30 @@ impl Bench {
     }
 }
 
-/// The rust/ggml ratio of median times for `m`'s kernel and working set, if both are in.
-fn rust_over_ggml(results: &[Measurement], m: &Measurement) -> Option<f64> {
-    let median = |imp: &str| {
-        results
-            .iter()
-            .find(|r| r.kernel == m.kernel && r.working_set == m.working_set && r.imp == imp)
-            .map(|r| r.ns_per_block.median)
-    };
-    Some(median("rust")? / median("ggml")?)
+/// Which of `n` implementations takes `slot` (0 = first) in sample `i`: the order rotates by
+/// one every two samples and runs backwards in every other one (ABBA BAAB for two; ABC CBA
+/// BCA ACB CAB BAC for three), so over 2n samples each implementation takes each slot twice,
+/// and drift and any position effect hit them all equally.
+fn sample_order(n: usize, i: usize, slot: usize) -> usize {
+    let k = if i % 2 == 0 { slot } else { n - 1 - slot };
+    (k + i / 2) % n
+}
+
+/// The time of every other implementation of `m`'s kernel and working set over ggml's,
+/// median over median, in results order. `m` is the ggml measurement.
+fn over_ggml<'a>(results: &'a [Measurement], m: &Measurement) -> Vec<(&'a str, f64)> {
+    results
+        .iter()
+        .filter(|r| r.kernel == m.kernel && r.working_set == m.working_set && r.imp != "ggml")
+        .map(|r| (r.imp.as_str(), r.ns_per_block.median / m.ns_per_block.median))
+        .collect()
 }
 
 fn print_measurement(m: &Measurement) {
     let ns = &m.ns_per_block;
     let (g_median, g_q1, g_q3) = m.gb_per_s();
     println!(
-        "{:<12} {:<9} {:<4}  ns/block {:6.2} [process medians {:.2}-{:.2}; IQR {:.2}-{:.2}, \
+        "{:<12} {:<9} {:<6}  ns/block {:6.2} [process medians {:.2}-{:.2}; IQR {:.2}-{:.2}, \
          min-max {:.2}-{:.2}]  GB/s {:.3} [IQR {:.3}-{:.3}], weights only {:.3}",
         m.kernel,
         m.working_set.name(),
@@ -641,8 +653,10 @@ pub fn run(register: impl FnOnce(&mut Bench)) {
     for m in &results {
         print_measurement(m);
         if m.imp == "ggml" {
-            if let Some(r) = rust_over_ggml(&results, m) {
-                println!("{:<23} rust/ggml time {r:.3}\n", "");
+            let ratios: Vec<String> =
+                over_ggml(&results, m).iter().map(|(imp, r)| format!("{imp}/ggml time {r:.3}")).collect();
+            if !ratios.is_empty() {
+                println!("{:<25} {}\n", "", ratios.join(", "));
             }
         }
     }
@@ -775,6 +789,46 @@ mod tests {
         // Each process's own median, lowest and highest: rust's were 1.5 and 3.5.
         assert_eq!(pooled[0].process_medians, (1.5, 3.5));
         assert_eq!(pooled[1].process_medians, (10.0, 20.0));
+    }
+
+    #[test]
+    fn every_implementation_takes_every_slot_equally_often() {
+        let order = |n, i| (0..n).map(|slot| sample_order(n, i, slot)).collect::<Vec<_>>();
+        assert_eq!(order(2, 0), [0, 1]);
+        assert_eq!(order(2, 1), [1, 0]);
+        assert_eq!(order(3, 0), [0, 1, 2]);
+        assert_eq!(order(3, 1), [2, 1, 0]);
+        for n in 1..=5 {
+            let mut count = vec![vec![0; n]; n]; // [implementation][slot]
+            for i in 0..2 * n {
+                let o = order(n, i);
+                let mut seen = o.clone();
+                seen.sort();
+                assert_eq!(seen, (0..n).collect::<Vec<_>>(), "sample {i} of {n}: {o:?}");
+                for (slot, &j) in o.iter().enumerate() {
+                    count[j][slot] += 1;
+                }
+            }
+            assert!(count.iter().flatten().all(|&c| c == 2), "{n}: {count:?}");
+        }
+    }
+
+    #[test]
+    fn every_implementation_is_timed_relative_to_ggml() {
+        let at = |imp, ws, median| Measurement {
+            working_set: ws,
+            ns_per_block: Summary { min: median, q1: median, median, q3: median, max: median },
+            ..sample_measurement(imp)
+        };
+        let results = [
+            at("rust", WorkingSet::InCache, 10.0),
+            at("scalar", WorkingSet::InCache, 40.0),
+            at("ggml", WorkingSet::InCache, 50.0),
+            at("rust", WorkingSet::Streamed, 20.0),
+            at("ggml", WorkingSet::Streamed, 40.0),
+        ];
+        assert_eq!(over_ggml(&results, &results[2]), [("rust", 0.2), ("scalar", 0.8)]);
+        assert_eq!(over_ggml(&results, &results[4]), [("rust", 0.5)]);
     }
 
     #[test]
