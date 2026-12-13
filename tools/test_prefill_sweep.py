@@ -60,6 +60,21 @@ class Render(unittest.TestCase):
         md = render({"a": {8: (5.0, 0.1), 16: (6.0, 0.1)}, "b": {16: (7.0, 0.1)}})
         self.assertIn("| 8 | **5.0 ± 0.1** | – |", md.splitlines())
 
+    def test_seconds_per_batch_with_the_quickest_in_bold(self):
+        # 8 tokens at 5 t/s take 1.6 s; 64 at 32 t/s take 2 s.
+        md = render({"gpu": {8: (8.0, 0.4), 64: (32.0, 0.8)},
+                     "cpu": {8: (5.0, 0.1), 64: (16.0, 0.1)}}, seconds=True)
+        self.assertEqual(md.splitlines(), [
+            "| batch | gpu (s) | cpu (s) |",
+            "|--:|--:|--:|",
+            "| 8 | **1.00** | 1.60 |",
+            "| 64 | **2.00** | 4.00 |",
+        ])
+
+    def test_seconds_for_a_zero_rate_is_a_dash(self):
+        md = render({"gpu": {8: (0.0, 0.0)}, "cpu": {8: (4.0, 0.1)}}, seconds=True)
+        self.assertIn("| 8 | – | **2.00** |", md.splitlines())
+
 
 class Main(unittest.TestCase):
     def test_table_from_each_setting_file_then_the_crossover(self):
@@ -76,6 +91,15 @@ class Main(unittest.TestCase):
         self.assertIn("| 32 | 6.0 ± 0.0 | **13.1 ± 0.6** |", lines)
         self.assertEqual(lines[-1], "crossover (offload-default at least as fast as "
                                     "no-op-offload from here up): batch 32")
+
+    def test_seconds_flag_prints_time_per_batch(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "offload-default.jsonl").write_text(bench_line(32, 16.0, 0.5) + "\n")
+            Path(d, "no-op-offload.jsonl").write_text(bench_line(32, 20.0, 0.1) + "\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                main([d, "--seconds"])
+        self.assertIn("| 32 | **1.60** | 2.00 |", buf.getvalue().splitlines())
 
 
 if __name__ == "__main__":

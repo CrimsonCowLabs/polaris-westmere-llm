@@ -36,12 +36,15 @@ def crossover(cpu, gpu):
     return best
 
 
-def render(table):
+def render(table, seconds=False):
     """Markdown table: one row per batch size, one column per setting
-    ({setting: parse_bench() result}), t/s ± stddev, the fastest in bold."""
+    ({setting: parse_bench() result}), t/s ± stddev, the fastest in bold.
+    With `seconds`, each cell is the time for the batch (size / mean t/s), with
+    no spread (read it from the t/s table)."""
     names = list(table)
     sizes = sorted({n for runs in table.values() for n in runs})
-    out = ["| batch | " + " | ".join(names) + " |", "|--:|" + "--:|" * len(names)]
+    heads = [f"{k} (s)" for k in names] if seconds else names
+    out = ["| batch | " + " | ".join(heads) + " |", "|--:|" + "--:|" * len(names)]
     for n in sizes:
         rates = {k: table[k][n][0] for k in names if n in table[k]}
         best = max(rates, key=rates.get)
@@ -51,7 +54,10 @@ def render(table):
                 cells.append("–")
                 continue
             ts, sd = table[k][n]
-            cell = f"{ts:.1f} ± {sd:.1f}"
+            if seconds and ts <= 0:  # a failed size: no time to show
+                cells.append("–")
+                continue
+            cell = f"{n / ts:.2f}" if seconds else f"{ts:.1f} ± {sd:.1f}"
             cells.append(f"**{cell}**" if k == best else cell)
         out.append(f"| {n} | " + " | ".join(cells) + " |")
     return "\n".join(out) + "\n"
@@ -62,6 +68,8 @@ def main(argv=None):
     ap.add_argument("dir", help="prefill-sweep.sh output directory (one NAME.jsonl per setting)")
     ap.add_argument("--cpu", default="no-op-offload", help="setting that keeps experts on the CPU")
     ap.add_argument("--gpu", default="offload-default", help="setting that offloads them")
+    ap.add_argument("--seconds", action="store_true",
+                    help="print the time per batch (s) instead of t/s")
     a = ap.parse_args(argv)
     table = {}
     for p in sorted(Path(a.dir).glob("*.jsonl")):
@@ -70,7 +78,7 @@ def main(argv=None):
             table[p.stem] = runs
     if not table:
         sys.exit(f"no llama-bench results in {a.dir}")
-    print(render(table), end="")
+    print(render(table, a.seconds), end="")
     if a.cpu in table and a.gpu in table:
         n = crossover(table[a.cpu], table[a.gpu])
         print(f"\ncrossover ({a.gpu} at least as fast as {a.cpu} from here up): "
