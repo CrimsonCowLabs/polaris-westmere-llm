@@ -1,8 +1,9 @@
 # Mac Pro 5,1 local LLM — plan
 
 Status: agreed 2026-12-09. Host installed 2026-12-10. Phases 0 and 1 are done. Phase 2's
-pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3 is in progress: the
-SSSE3 MXFP4 vec_dot is in the crate (#39), and its gate is next.
+pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3's SSSE3 MXFP4 vec_dot
+(#39) passed its gate and ships (2026-12-13, #40): decode 3.1× with the service split (tg64
+4.55 → 14.01 tok/s). Deploying it is a separate ticket.
 
 ## Goal
 
@@ -249,7 +250,7 @@ Mac's own startup menu is invisible.
 ## Roadmap
 
 Phase 0 results: `docs/bench/phase0.md` in the project repo. Phase 1: `docs/bench/phase1.md`.
-Phase 2: `docs/bench/phase2.md`.
+Phase 2: `docs/bench/phase2.md`. Phase 3: `docs/bench/phase3.md`.
 
 Each phase is gated on benchmarks. Reorder if the data says so.
 
@@ -338,9 +339,27 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      to the scalar port, which stays as an internal reference. Microbenchmark (baseline
      `docs/bench/phase3-kernels.json`): 7.32 ns/block in cache and 7.55 streamed, 5.4–5.5× the
      Phase 2 baseline, and 2.25 GB/s weights-only per core against a ~1.8 GB/s per-core share
-     of STREAM. Next: the gate (KL gate, decode A/B). Computing the scales in SIMD would save
-     another ~14% in cache, if decode shows the kernel still limits it.
+     of STREAM. Computing the scales in SIMD would save another ~14% in cache.
+   - **Phase 3 gate passed: ship (#40, `docs/bench/phase3.md`, "Phase 3 gate").** From a fresh
+     clone, the patched build passes the Westmere guard (122 binaries) and logs the kernel at
+     startup. Greedy output is token-identical to stock CPU only and with the service split, and
+     the KL gate passes with KLD 0. **Decode baseline, Phase 3 patched build**, pinned, three
+     interleaved rounds against stock:
+     - llama-bench tg64, service split: 14.01 ± 0.33 tok/s (13.53–14.40) vs stock 4.55 ± 0.02
+       (3.08×); prefill unchanged.
+     - CPU-only tg32 (`-dev none`): 7.24 ± 0.21 vs 2.75 ± 0.03 (2.63×).
+     - Replay of the Phase 0 session with the service config: decode 12.89–13.18 tok/s vs
+       4.46–4.51 (3-request medians), session TTFT 193–194 s vs 201 s (prefill identical; the
+       ~0.4 s a request saved is decode before the first streamed token), no spill.
+     - perf: vec_dot is 49% of a service-split decode (79–82% before); libgomp barrier waiting is
+       next at 40%, and `quantize_row_q8_0` is under 0.3%. CPU only, the scalar Q8_0 × Q8_0
+       vec_dot (dense weights, on the GPU in the service split) is next at 40%.
+     - Follow-ups: deploy the patched build; re-run the `--n-cpu-moe` A/B and the offload
+       threshold sweep; measure NUMA placement (Phase 5) before Phase 4, which the profile says
+       would gain almost nothing.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
+   After Phase 3 it is under 0.3% of decode samples (#40), so this phase is likely to be
+   reordered or dropped.
 5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.
 6. **SSSE3 weight repack + medium-batch GEMM tile** for CPU-side batches.
 7. **Polaris Vulkan tuning** for prefill. The current GCN tuning was picked on Vega 20.
@@ -350,6 +369,7 @@ Expectations (estimates, not measurements):
   compute vs ~5–10 s on the RX 570 with weights streamed over PCIe.
 - The Westmere kernels mainly improve decode. With the measured ~21 GB/s, the CPU ceiling for
   gpt-oss-20b experts in RAM is ~11 tok/s. Stock scalar code reaches 2.8 tok/s (Phase 0).
+  Measured after Phase 3 (#40): 7.2 tok/s CPU only and 14.0 with the service split.
 
 ## Findings: llama.cpp on an SSE-only build
 
