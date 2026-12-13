@@ -129,11 +129,18 @@ def completed(record) -> bool:
     return incomplete_reason(record) is None
 
 
-def make_proxy(listen, upstream, record_path):
-    """Build (but don't start) a recording proxy server."""
+def make_proxy(listen, upstream, record_path, observer=None):
+    """Build (but don't start) a recording proxy server. With record_path None
+    nothing is recorded. An observer (e.g. prewarm.Prewarmer) is told about
+    each POST: observer.request_arrived(path, request) before it is forwarded,
+    and observer.response_done(path, request, status, events, outcome) once
+    its response has been relayed and recorded; `request` is the parsed JSON
+    body (or the decoded text if it isn't JSON). Both run on the client's
+    handler thread, so they must return quickly."""
     up = urllib.parse.urlsplit(upstream)
-    record_path = Path(record_path)
-    record_path.parent.mkdir(parents=True, exist_ok=True)
+    if record_path is not None:
+        record_path = Path(record_path)
+        record_path.parent.mkdir(parents=True, exist_ok=True)
     lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -207,11 +214,13 @@ def make_proxy(listen, upstream, record_path):
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             wall = time.time()
-            t_request, status, events, outcome = self._forward(body)
             try:
                 request = json.loads(body)
             except ValueError:
                 request = body.decode("utf-8", "replace")
+            if observer is not None:
+                observer.request_arrived(self.path, request)
+            t_request, status, events, outcome = self._forward(body)
             record = {"ts": wall, "path": self.path, "status": status,
                       "request": request,
                       "metrics": measure_stream(events, t_request)}
@@ -221,8 +230,11 @@ def make_proxy(listen, upstream, record_path):
                 record[outcome] = True
             if outcome == "client_aborted":
                 record["metrics"]["delivered_chunks"] = _delivered_chunks(events)
-            with lock, record_path.open("a") as f:
-                f.write(json.dumps(record) + "\n")
+            if record_path is not None:
+                with lock, record_path.open("a") as f:
+                    f.write(json.dumps(record) + "\n")
+            if observer is not None:
+                observer.response_done(self.path, request, status, events, outcome)
 
         def log_message(self, *args):
             pass
