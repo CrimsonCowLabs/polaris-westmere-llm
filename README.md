@@ -311,7 +311,8 @@ journalctl -u llama-prewarm -o cat --no-pager \
 ```
 
 `--since` takes the measurement start posted on #36 (UTC, ISO-8601); it leaves out the deploy's
-own test replay. The report gives the turn boundaries seen (one per turn-ending answer: each
+own test replay. Don't replay through the live proxy (`tools/config_ab.py --via`) during the
+measurement: those turns land in the same journal. The report gives the turn boundaries seen (one per turn-ending answer: each
 `prewarm_done`, `_failed`, `_cancelled` or `_skipped` event), the share of turns that reused an
 unfinished pre-warm and their median wait, the skipped turns (a reply before the pre-warm was
 even sent) and the fast-reply share (reused unfinished + skipped), which is what #36's 25% / 10%

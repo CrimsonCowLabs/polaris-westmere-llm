@@ -350,6 +350,15 @@ class PrewarmProxy(unittest.TestCase):
         self.up.stream = TOOL_CALL_STREAM
         self.assertEqual(self.post(turn_request()), b"".join(TOOL_CALL_STREAM))
 
+    def test_a_failed_prewarm_logs_the_error_type_and_status_but_no_text(self):
+        self.up.template_status = 500
+        self.post(turn_request(messages=[{"role": "user", "content": "SECRET"}]))
+        self.wait_idle()
+        failed = self.log[0]
+        self.assertEqual(failed["error"], "UpstreamStatus")
+        self.assertEqual(failed["status"], 500)
+        self.assertEqual(set(failed), {"event", "ts", "elapsed_s", "error", "status"})
+
     def test_an_unreachable_server_for_the_prewarm_is_logged(self):
         prewarmer = Prewarmer("http://127.0.0.1:9", self.log.append)
         prewarmer.response_done("/v1/chat/completions", turn_request(), 200,

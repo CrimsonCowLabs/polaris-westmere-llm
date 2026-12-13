@@ -8,10 +8,15 @@ defined on (#38).
   exactly one of prewarm_done, prewarm_failed, prewarm_cancelled or
   prewarm_skipped, so those four events are counted. A final answer the user
   never replied to (the end of a session) counts too, so the shares below
-  are slight lower bounds.
+  are slight lower bounds. A pre-warm in progress when the proxy restarts
+  logs nothing, so that boundary is missed.
 - A fast reply is a turn that arrived before its pre-warm was done: it
   reused an unfinished pre-warm (prewarm_reused_unfinished, with how long it
   waited) or arrived before the pre-warm was even sent (prewarm_skipped).
+  Any chat request skips it, not only the user's reply; with OpenCode's
+  title agent off (deploy/opencode.json) that is in practice the reply.
+- Replays through the live proxy (config_ab.py --via) log events too: run
+  them before the measurement start, or not during the measurement.
 
     journalctl -u llama-prewarm -o cat | python3 tools/prewarm_report.py --since 2026-12-13T12:00:00Z
 """

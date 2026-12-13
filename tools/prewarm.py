@@ -107,6 +107,14 @@ def extends(prewarmed, body):
 CHAT_PATH = "/v1/chat/completions"
 
 
+class UpstreamStatus(RuntimeError):
+    """llama-server answered a pre-warm's request with a status other than 200."""
+
+    def __init__(self, path, status):
+        super().__init__(f"{path} answered HTTP {status}")
+        self.status = status
+
+
 class _Inflight:
     """One pre-warm's /completion request, which another thread can cancel."""
 
@@ -136,7 +144,9 @@ class Prewarmer:
     by prewarm_reused_unfinished when the next turn arrived while it was
     still running, waited for it and reused it; its wait_s is how long that
     turn waited (from its arrival to the pre-warm's end). Every field but
-    "event" is a number: no prompt text."""
+    "event" is a number, bar a failure's "error", which is only the
+    exception's type name (with "status" for an HTTP error): never text from
+    a request or a response."""
 
     # How long a cancelling request waits for the pre-warm thread to let go.
     CANCEL_WAIT_S = 2.0
@@ -196,7 +206,7 @@ class Prewarmer:
         resp = conn.getresponse()
         data = resp.read()
         if resp.status != 200:
-            raise RuntimeError(f"{path} answered HTTP {resp.status}")
+            raise UpstreamStatus(path, resp.status)
         return json.loads(data)
 
     def _emit(self, event, t0, **fields):
@@ -223,11 +233,12 @@ class Prewarmer:
                 inflight = self._inflight = _Inflight(next_messages(request, answer), conn)
             result = self._post(conn, "/completion",
                                 {"prompt": prompt, "n_predict": 0, "cache_prompt": True})
-            finished = time.monotonic()
+            with self._lock:  # finished: a later request can't join it any more
+                finished = time.monotonic()
+                joined_at = inflight.joined_at
+                self._inflight = None
             self._emit("prewarm_done", t0, prompt_chars=len(prompt),
                        timings=result.get("timings"))
-            with self._lock:
-                joined_at = inflight.joined_at
             if joined_at is not None:
                 self.log({"event": "prewarm_reused_unfinished", "ts": time.time(),
                           "wait_s": round(finished - joined_at, 3)})
@@ -235,7 +246,9 @@ class Prewarmer:
             if inflight is not None and inflight.cancelled:
                 self._emit("prewarm_cancelled", t0)
             else:
-                self._emit("prewarm_failed", t0, error=f"{type(e).__name__}: {e}")
+                status = getattr(e, "status", None)
+                self._emit("prewarm_failed", t0, error=type(e).__name__,
+                           **({"status": status} if isinstance(status, int) else {}))
         finally:
             with self._lock:
                 if inflight is not None:

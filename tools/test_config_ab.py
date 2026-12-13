@@ -572,6 +572,9 @@ class TurnArgs(unittest.TestCase):
     def test_turn_end_needs_a_turn_gap(self):
         self.assertIn("--turn-end needs --turn-gap", self.refused("--turn-end", "1"))
 
+    def test_via_needs_a_turn_gap(self):
+        self.assertIn("--via needs --turn-gap", self.refused("--via", "http://h:8081"))
+
     def test_via_and_prewarm_are_exclusive(self):
         self.assertIn("--via and --prewarm",
                       self.refused("--turn-gap", "0", "--prewarm", "--via", "http://h:8081"))

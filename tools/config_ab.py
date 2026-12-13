@@ -633,7 +633,9 @@ def main(argv=None):
                          "goes to prewarm-NAME.jsonl in --out")
     ap.add_argument("--via", default=None, metavar="URL",
                     help="replay through an already-running proxy at URL (e.g. the live "
-                         "llama-prewarm service on :8081) instead of the server itself")
+                         "llama-prewarm service on :8081) instead of the server itself. Its "
+                         "pre-warms land in that proxy's journal, the one #36's reply-speed "
+                         "report reads, and the replay doesn't wait for its last one")
     ap.add_argument("--journal", action="store_true",
                     help="save each config's service log to journal-NAME.log in --out "
                          "(add -lv 4 to a config for checkpoint traces; "
@@ -650,6 +652,8 @@ def main(argv=None):
         ap.error("--turn-end needs --turn-gap")
     if a.prewarm and a.turn_gap is None:
         ap.error("--prewarm needs --turn-gap: a capped replay never ends a turn")
+    if a.via and a.turn_gap is None:
+        ap.error("--via needs --turn-gap: a capped replay never ends a turn")
     if a.prewarm and a.via:
         ap.error("--via and --prewarm are exclusive: --prewarm runs its own proxy")
     try:
