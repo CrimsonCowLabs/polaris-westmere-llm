@@ -546,6 +546,16 @@ def through_prewarm_proxy(server, log_path):
             thread.join()
 
 
+def replay_target(server, a, out_dir, name):
+    """Context manager yielding the URL config `name` is replayed against:
+    the server itself, a local pre-warm proxy (--prewarm, logging to
+    prewarm-NAME.jsonl in out_dir) or an already-running proxy (--via, e.g.
+    the live llama-prewarm service, whose events go to its own journal)."""
+    if a.prewarm:
+        return through_prewarm_proxy(server, out_dir / f"prewarm-{name}.jsonl")
+    return contextlib.nullcontext(a.via or server)
+
+
 def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a):
     print(f"== {name}: {args}" + "".join(f" {k}={v}" for k, v in env),
           file=sys.stderr, flush=True)
@@ -560,8 +570,7 @@ def run_config(service, devdir, original_env, name, args, env, recs, out_dir, a)
             server = service.server_url()
             turns = (Turns(a.turn_gap, a.turn_seed, tuple(n - 1 for n in a.turn_end))
                      if a.turn_gap is not None else None)
-            with (through_prewarm_proxy(server, out_dir / f"prewarm-{name}.jsonl")
-                  if a.prewarm else contextlib.nullcontext(server)) as target:
+            with replay_target(server, a, out_dir, name) as target:
                 rows = replay_session(target, recs, out_dir / f"replay-{name}.jsonl",
                                       a.max_tokens, "capped", turns)
             decode = None
@@ -622,6 +631,9 @@ def main(argv=None):
     ap.add_argument("--prewarm", action="store_true",
                     help="replay through a pre-warm proxy (tools/prewarm.py); its log "
                          "goes to prewarm-NAME.jsonl in --out")
+    ap.add_argument("--via", default=None, metavar="URL",
+                    help="replay through an already-running proxy at URL (e.g. the live "
+                         "llama-prewarm service on :8081) instead of the server itself")
     ap.add_argument("--journal", action="store_true",
                     help="save each config's service log to journal-NAME.log in --out "
                          "(add -lv 4 to a config for checkpoint traces; "
@@ -638,6 +650,8 @@ def main(argv=None):
         ap.error("--turn-end needs --turn-gap")
     if a.prewarm and a.turn_gap is None:
         ap.error("--prewarm needs --turn-gap: a capped replay never ends a turn")
+    if a.prewarm and a.via:
+        ap.error("--via and --prewarm are exclusive: --prewarm runs its own proxy")
     try:
         envs = env_by_config(names, a.config_env)
     except ValueError as e:

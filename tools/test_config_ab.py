@@ -11,7 +11,8 @@ from config_ab import (MemSampler, apply_overrides, config_env_text, env_by_conf
                        failed_result, is_spill, journal_cmd, parse_config, parse_fdinfo,
                        render_table, save_journal,
                        replay_session, restoring, spill_reasons, spilled_mib, summarize,
-                       parse_config_env, through_prewarm_proxy, Turns, with_env_line,
+                       parse_config_env, replay_target, through_prewarm_proxy, Turns,
+                       with_env_line,
                        with_env_value)
 from test_replay import ANSWER, answering_server, fake_llama_server, record, two_turns
 
@@ -571,6 +572,10 @@ class TurnArgs(unittest.TestCase):
     def test_turn_end_needs_a_turn_gap(self):
         self.assertIn("--turn-end needs --turn-gap", self.refused("--turn-end", "1"))
 
+    def test_via_and_prewarm_are_exclusive(self):
+        self.assertIn("--via and --prewarm",
+                      self.refused("--turn-gap", "0", "--prewarm", "--via", "http://h:8081"))
+
     def test_turn_end_must_name_a_request_of_the_session(self):
         for n in ("0", "5"):
             with self.subTest(n):
@@ -593,6 +598,31 @@ class ThroughPrewarmProxy(unittest.TestCase):
                          ["/v1/chat/completions", "/apply-template"])
         # The fake can't render, so the one pre-warm fails, and is logged.
         self.assertEqual(events, ["prewarm_failed"])
+
+
+class ReplayTarget(unittest.TestCase):
+    def args(self, **kw):
+        return type("A", (), {"prewarm": False, "via": None, **kw})()
+
+    def test_the_server_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            with replay_target("http://s:8080", self.args(), Path(d), "a") as target:
+                self.assertEqual(target, "http://s:8080")
+
+    def test_a_running_proxy_with_via(self):
+        with tempfile.TemporaryDirectory() as d:
+            with replay_target("http://s:8080", self.args(via="http://s:8081"),
+                               Path(d), "a") as target:
+                self.assertEqual(target, "http://s:8081")
+            self.assertEqual(list(Path(d).iterdir()), [])
+
+    def test_a_local_prewarm_proxy_with_prewarm(self):
+        with tempfile.TemporaryDirectory() as d, answering_server(["Done."]) as (url, _), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with replay_target(url, self.args(prewarm=True), Path(d), "a") as target:
+                self.assertTrue(target.startswith("http://127.0.0.1:"))
+                self.assertNotEqual(target, url)
+            self.assertTrue(Path(d, "prewarm-a.jsonl").exists())
 
 
 if __name__ == "__main__":
