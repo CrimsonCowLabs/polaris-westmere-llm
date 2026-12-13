@@ -286,8 +286,9 @@ and start a new OpenCode session. **To roll back**, set `MACPRO_PORT=8080` (llam
 directly; it stays reachable there) and start a new session. To take the proxy out of service on
 the host as well: `sudo systemctl disable --now llama-prewarm`.
 
-Port 8081 is now taken, so a recording session (`tools/recproxy.py`,
-`docs/bench/phase1-live.md`) listens on another port, e.g. 8082, with `MACPRO_PORT` set to match.
+Port 8081 is now taken, so a recording session (`tools/recproxy.py`) listens on 8082 with
+`--upstream` set to the pre-warm proxy on 8081, and OpenCode uses `MACPRO_PORT=8082` for that
+session only. `docs/bench/phase1-live.md` is the runbook.
 
 **Install, or update after a pull**, on the Mac Pro:
 

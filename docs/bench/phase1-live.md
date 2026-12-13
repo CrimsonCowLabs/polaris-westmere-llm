@@ -1,79 +1,84 @@
-# Phase 1 live session: runbook (#16)
+# Live OpenCode session: runbook (#16, #35)
 
-How to record the Phase 1 live OpenCode session on the combined Phase 1 config, with the same
-two-turn task as Phase 0 (`docs/bench/phase0.md`, "Headline"). Agents don't run this session:
-it needs OpenCode with edit and bash permissions, so a person drives it.
-The results go in `docs/bench/phase1.md`, under "Phase 1 roll-up (#16)" → "Live session".
+How to record a live OpenCode session on the **deployed** service, with the same two-turn task
+as Phase 0 (`docs/bench/phase0.md`, "Headline"). Agents don't run this session: it needs
+OpenCode with edit and bash permissions, so a person drives it.
+
+This version is for #35: confirm in real use that turn 2 stays warm on the deployed fix,
+llama-server with `--ctx-checkpoints 64` (#33, #34) behind the pre-warm proxy (#37, #38). The
+Phase 1 live session (#16) used an earlier version of this runbook, which applied the combined
+Phase 1 config by hand; see this file's git history. Don't follow that version any more: its
+step 1 overwrites the live env file and `/etc/default/llama-server.phase0`.
 
 Where a command runs:
 - **host**: the Mac Pro, over SSH, in your working copy `~/src/polaris-westmere-llm`;
 - **laptop**: the MacBook, in your checkout of this repo (`$REPO` below).
 
-## 1. Apply the combined config (host)
+The request path during the session:
 
-The combined config is `deploy/llama-server.env.example` as it is on `main`:
-- the #11 template flags;
-- `--load-mode none` (#13);
-- `-t 12 -C 0xfff --cpu-strict 1` (#14);
-- `GGML_OP_OFFLOAD_MIN_BATCH=4` (#13).
+```
+OpenCode (laptop) -> recproxy :8082 -> llama-prewarm :8081 -> llama-server :8080
+                     records the session   pre-warms turn 2       the deployed build
+```
 
-`--n-cpu-moe 14`, f16 KV, `-ub 2048` and SWA checkpoints are unchanged.
+The recording proxy sits in front of the pre-warm proxy, so the recording shows what OpenCode
+sees with the fix. 8081 belongs to `llama-prewarm` (#38); don't start anything else on it.
+
+## 1. Check the deployed service (host)
+
+Nothing in this step changes the service. It only checks that what's running is the deployed
+config (README, "Live service" and "Pre-warm proxy").
 
 ```bash
 cd ~/src/polaris-westmere-llm
-git pull --ff-only                      # needs main with #10-#16 (tools + deploy files)
+git pull --ff-only                      # for the current tools/; the service doesn't run from here
+ip=$(sed -n 's/^LLAMA_HOST=//p' /etc/default/llama-server)
 
-# Keep the Phase 0 env file, then write the example with this host's Tailscale IP.
-sudo cp -p /etc/default/llama-server /etc/default/llama-server.phase0
-ip=$(sed -n 's/^LLAMA_HOST=//p' /etc/default/llama-server.phase0)
-sed "s/^LLAMA_HOST=.*/LLAMA_HOST=$ip/" deploy/llama-server.env.example \
-  | sudo tee /etc/default/llama-server >/dev/null
+# The live env file matches the deploy clone's example, apart from LLAMA_HOST and comments
+# (prints SAME):
+diff <(grep -vE '^(#|$|LLAMA_HOST=)' ~/src/pwl-deploy/deploy/llama-server.env.example) \
+     <(sudo grep -vE '^(#|$|LLAMA_HOST=)' /etc/default/llama-server) && echo SAME
 
-# Only LLAMA_HOST may differ from the example (prints nothing if so):
-diff <(grep -v '^LLAMA_HOST=' deploy/llama-server.env.example) \
-     <(grep -v '^LLAMA_HOST=' /etc/default/llama-server)
-
-# Install the unit and /etc/llama-server/gpt-oss-pinned-date.jinja, daemon-reload,
-# and restart the service (which also empties the prompt cache).
-deploy/install-llama-server.sh
-```
-
-The pinned date stays at the example's `2026-12-10`. Leave it there for this session: a
-different date only changes ~10 tokens of the system prompt.
-
-Check that the service came up with the combined config (the load takes ~50 s):
-
-```bash
-for i in $(seq 1 60); do curl -sf "http://$ip:8080/health" >/dev/null && break; sleep 5; done
-systemctl is-active llama-server                                   # active
-tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value llama-server)/cmdline; echo
+systemctl is-active llama-server llama-prewarm                     # active, active
+readlink /proc/$(systemctl show -p MainPID --value llama-server)/exe
+#   /home/aaron/src/pwl-deploy/build/llama-stock/bin/llama-server
+tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value llama-server)/cmdline \
+  | grep -A1 -- --ctx-checkpoints                                   # --ctx-checkpoints, 64
+curl -s "http://$ip:8080/health"; echo                             # {"status":"ok"}
+curl -s "http://$ip:8081/health"; echo                             # {"status":"ok"} via the proxy
 grep -c current_date <(curl -s "http://$ip:8080/props")            # >= 1: pinned template
 # Renders twice and checks the tools, channels and reasoning level are in the prompt.
 python3 tools/template_check.py --expect identical "http://$ip:8080" "http://$ip:8080"
 #   ... Current date: 2026-12-10   (twice), then PASS: identical
 ```
 
-To go back to Phase 0 later:
-`sudo cp -p /etc/default/llama-server.phase0 /etc/default/llama-server && sudo systemctl restart llama-server`.
+If any check fails, fix the deploy first (README, "Live service"); don't record on a config
+that isn't the deployed one.
 
 ## 2. Start the recording proxy (host)
+
+Name the recording after the ticket. It goes under `bench-results/`, which git ignores.
 
 ```bash
 cd ~/src/polaris-westmere-llm
 ip=$(sed -n 's/^LLAMA_HOST=//p' /etc/default/llama-server)   # if this is a new shell
+rec=bench-results/sessions/issue35-live.jsonl
 mkdir -p bench-results/sessions
 tmux new-session -d -s rec \
-  "python3 tools/recproxy.py --listen $ip:8081 --upstream http://$ip:8080 \
-     --record bench-results/sessions/phase1-live.jsonl"
+  "python3 tools/recproxy.py --listen $ip:8082 --upstream http://$ip:8081 --record $rec"
 tmux ls                                                            # rec: 1 windows
+curl -s "http://$ip:8082/health"; echo                             # {"status":"ok"} end to end
 ```
 
-Restart the service right before the session, so the first turn is cold as it was in
-Phase 0. `install-llama-server.sh` already restarted it; do this again if anything has
-used the server since:
-`sudo systemctl restart llama-server`, then wait for `/health` as in step 1.
+Restart llama-server right before the session, so the first turn is cold as it was in Phase 0.
+The pre-warm proxy doesn't need a restart; it keeps running while llama-server restarts.
 
-## 3. Point OpenCode at the proxy (laptop)
+```bash
+sudo systemctl restart llama-server
+for i in $(seq 1 60); do curl -sf "http://$ip:8080/health" >/dev/null && break; sleep 5; done
+```
+
+## 3. Point OpenCode at the recording proxy (laptop)
 
 Use the same task in the same scratch copy of `tools/` as Phase 0: `tools/` from the
 Phase 0 commit `0dbd319`, where `recproxy.py` has no `--max-records` yet.
@@ -82,13 +87,15 @@ Phase 0 commit `0dbd319`, where `recproxy.py` has no `--max-records` yet.
 rm -rf /tmp/pwl-live && mkdir -p /tmp/pwl-live
 git -C "$REPO" archive 0dbd319 tools | tar -x -C /tmp/pwl-live
 cd /tmp/pwl-live/tools
-MACPRO_HOST=<macpro-tailscale-host> MACPRO_PORT=8081 \
+MACPRO_HOST=<macpro-tailscale-host> MACPRO_PORT=8082 \
   OPENCODE_CONFIG="$REPO/deploy/opencode.json" opencode
 ```
 
+Set `MACPRO_PORT=8082` on this command line only: your everyday setting stays 8081.
 `deploy/opencode.json` selects `macpro/gpt-oss-20b` and disables the title agent (#10).
-Use the TUI, as in Phase 0. Leave OpenCode's default permission prompts on, and approve
-each edit and test run yourself.
+Check the TUI shows the Mac Pro's `gpt-oss-20b` before sending turn 1. Use the TUI, as in
+Phase 0. Leave OpenCode's default permission prompts on, and approve each edit and test run
+yourself.
 
 ## 4. Run the Phase 0 task (laptop, in the TUI)
 
@@ -97,6 +104,17 @@ Send turn 1 and let it finish, including its test run:
 ```text
 Read recproxy.py and test_recproxy.py. Add a --max-records N option to recproxy.py that stops recording after N records (keep proxying). Add a test for it in the same style as the existing tests, then run: python3 -m unittest test_recproxy
 ```
+
+**Before sending turn 2, wait for the pre-warm.** It takes about 80 s after turn 1's final
+answer. Watch for it on the host:
+
+```bash
+journalctl -u llama-prewarm -o cat -f      # wait for a "prewarm_done" line, then Ctrl-C
+```
+
+If no `prewarm_done` line appears within about 3 minutes, note what the journal shows instead
+(`prewarm_failed`, `prewarm_cancelled`, or nothing), and send turn 2 anyway. That result is
+worth recording too.
 
 Then send turn 2 and let it finish:
 
@@ -110,7 +128,16 @@ Then quit OpenCode. Don't start a third turn: Phase 0 had only these two.
 
 ```bash
 tmux kill-session -t rec
-python3 tools/session_report.py bench-results/sessions/phase1-live.jsonl
+python3 tools/session_report.py "$rec"
+```
+
+Turn 2's first request is the one that matters: its cached tokens should be nearly the whole
+prompt, and its TTFT near the warm-turn median, not the ~124 s of the Phase 1 live session.
+
+The pre-warm events from the session (numbers only, no prompt text):
+
+```bash
+journalctl -u llama-prewarm -o cat --since "-30 min" --no-pager | grep '"event"'
 ```
 
 Also check that nothing spilled during the session: the fdinfo gap should be 0 MiB.
@@ -124,17 +151,19 @@ done | sort -u
 ```
 
 The recording holds full prompt text. Keep it on the host under `bench-results/` (ignored
-by git) and don't commit it.
+by git) and don't commit it. The session's turn end also lands in the pre-warm journal that
+#36's measurement reads. That's intended: it's a real session.
 
 ## 6. Write it up
 
-In `docs/bench/phase1.md`, "Phase 1 roll-up (#16)" → "Live session":
+In `docs/bench/phase1.md`, add a "Live session on the deployed fix (#35)" section after
+"Pre-warming turn 2 (#37)":
 
-1. Paste the `session_report.py` table in place of the placeholder.
-2. Fill in the "Phase 1 live" column of the comparison table from its summary lines:
-   - `requests … · TTFT median …, decode median …` gives the all-requests TTFT median and
-     decode median;
-   - `warm turns …` gives the warm-turn median;
-   - `first turn #N: TTFT …` gives the cold first turn.
-3. Fill the live numbers into the drafted #2 summary in the same section, post it on #2,
-   and tick #16's live-session criterion.
+1. Paste the `session_report.py` table.
+2. Add a comparison with the Phase 1 live session ("Phase 1 roll-up (#16)" → "Live session"):
+   turn 2's first request (cached tokens and TTFT; Phase 1: 0 cached, 123.7 s), the session's
+   total TTFT (Phase 1: 335 s), the warm-turn median, the cold first turn and the decode
+   median, from `session_report.py`'s summary lines.
+3. Add the pre-warm event for the turn boundary (`elapsed_s`, and whether turn 2 reused it)
+   and the fdinfo result.
+4. Tick #35's criteria and close #23 with the result, as #35 says.
