@@ -307,18 +307,34 @@ rebuild.
 
 ### Rollback
 
-`/etc/default/llama-server.pre-41` is the env file from before #41 (sha256 `893c95fc…738c`, the
-same file as `.post-34`): the stock build, `build/llama-stock`. `/etc/default/llama-server.post-41`
-is the env file #41 deployed (sha256 `98956bd1…39a0`). The two differ only in `LLAMA_BIN`. Keep
+**Offload threshold (#42).** `/etc/default/llama-server.pre-42` is the env file from before #42
+(sha256 `98956bd1…39a0`, the same file as `.post-41`): `GGML_OP_OFFLOAD_MIN_BATCH=4`.
+`/etc/default/llama-server.post-42` is the file #42 deployed (sha256 `873e2729…7cc1`):
+`GGML_OP_OFFLOAD_MIN_BATCH=40` (`docs/bench/phase3.md`, "Offload threshold re-tuned"). The two
+differ only in that line and its comment, and both run the patched build. To go back to 4:
+
+```sh
+sudo cp /etc/default/llama-server.pre-42 /etc/default/llama-server && ~/src/pwl-deploy/deploy/install-llama-server.sh
+sudo cat /proc/$(systemctl show -p MainPID --value llama-server)/environ | tr '\0' '\n' | grep GGML_OP
+```
+
+and forward again with `.post-42`. Each direction was tested once in #42 (healthy after 10 s).
+
+**Build.** `/etc/default/llama-server.pre-41` is the env file from before #41 (sha256
+`893c95fc…738c`, the same file as `.post-34`): the stock build, `build/llama-stock`.
+`/etc/default/llama-server.post-41` is the env file #41 deployed (sha256 `98956bd1…39a0`). The two differ only in `LLAMA_BIN`. Keep
 both files and the stock build dir; they're the rollback. To roll back to stock, on the Mac Pro:
 
 ```sh
 sudo cp /etc/default/llama-server.pre-41 /etc/default/llama-server && ~/src/pwl-deploy/deploy/install-llama-server.sh
 ```
 
-and to roll forward again, the same with `.post-41`. The install script's `OK: llama-server is
-up and healthy` line is the health check; `curl -s http://100.71.141.80:8080/health` answers
-`{"status":"ok"}`, and the `readlink` above shows which binary runs. Each direction was tested
+and to roll forward again to the current config, the same with **`.post-42`** (not `.post-41`,
+which is the patched build at #13's threshold of 4). `.pre-41` carries
+`GGML_OP_OFFLOAD_MIN_BATCH=4` too, so rolling the build back also returns the threshold to the
+value measured for the stock build; 40 was measured on the patched build only.
+The install script's `OK: llama-server is up and healthy` line is the health check;
+`curl -s http://100.71.141.80:8080/health` answers `{"status":"ok"}`, and the `readlink` above shows which binary runs. Each direction was tested
 once in #41 (about 10 s to healthy each way).
 
 The older rollback is still there: `/etc/default/llama-server.pre-34` is the env file from

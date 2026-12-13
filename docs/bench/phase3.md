@@ -403,3 +403,152 @@ Outage, 2026-12-13 PST: the deploy restart 13:21:19–13:21:30, the rollback tes
 (two restarts), and the replay 13:22:19–13:26:48, which restarts the unit at each end and holds
 the server meanwhile. About 5.5 min in all. Raw outputs are on the Mac Pro in
 `~/src/pwl-issue41/out/`.
+
+## Offload threshold re-tuned (#42)
+
+**Decision: `GGML_OP_OFFLOAD_MIN_BATCH` 4 → 40, deployed.** With the SSSE3 vec_dot the CPU expert
+path beats an offloaded ubatch up to about 36 tokens, so the crossover moved from batch 4 (#13)
+to batch 40. On the Phase 0 session, session TTFT drops 5% and replay decode rises 12–17%. The
+decode gain is a side effect: at 4, Vulkan also offloaded decode's expert-bias adds (below).
+
+### Prefill sweep
+
+`bench/phase1/prefill-sweep.sh` with the deployed build's llama-bench
+(`~/src/pwl-deploy/build/llama-patched`), service stopped, 5 reps, now pinned like the service
+(`-t 12 -C 0xfff --cpu-strict 1`) and with the experts in the pinned buffer (`-lm none`) in both
+columns: `load-mode-none-no-op-offload` (CPU path, new setting) against
+`load-mode-none-min-batch-1` (offload at every size). Seconds per batch (one ubatch of N
+tokens), from `tools/prefill_sweep.py --seconds`; the t/s are N / s. The second run (28–56)
+narrows the crossover.
+
+| batch | CPU path, s (t/s) | offloaded, s (t/s) | #13 CPU (scalar, mmap, unpinned), t/s |
+|--:|--:|--:|--:|
+| 1 | **0.06** (15.4) | 0.24 (4.1) | 4.7 |
+| 2 | **0.10** (19.8) | 0.38 (5.2) | – |
+| 4 | **0.17** (23.0) | 0.52 (7.7) | 5.5 |
+| 8 | **0.33** (24.0) | 0.65 (12.4) | 5.8 |
+| 12 | **0.52** (22.9) | 0.98 (12.3) | 5.7 |
+| 16 | **0.65** (24.7) | 1.04 (15.4) | 5.8 |
+| 24 | **0.90** (26.8) | 1.14 (21.0) | 5.9 |
+| 28 | **1.02** (27.5) | 1.22 (23.0) | – |
+| 32 | **1.13** (28.4) | 1.24 (25.9) | 6.0 |
+| 36 | **1.27** (28.4) | 1.30 (27.7) | – |
+| 40 | 1.39 (28.8) | **1.34** (29.9) | – |
+| 48 | 1.63 (29.5) | **1.41** (34.0) | – |
+| 64 | 2.10 (30.4) | **1.49** (43.0) | 6.1 |
+| 128 | 4.05 (31.6) | **1.79** (71.5) | 6.1 |
+
+CPU sd ≤ 0.7 t/s, offloaded ≤ 2.6 t/s. Sizes 3, 6, 20, 44 and 56 were measured too and fit the
+curves.
+
+- **The CPU path is 3–5× faster than #13's** (mostly the kernel; #13's column was also unpinned
+  and mmapped) and no longer flat: 15 t/s at batch 1, ~24 at 4–16,
+  rising to ~30 as a batch reuses each expert row for more tokens.
+- **The offloaded side is unchanged** (#13: 32 tokens 1.25 s, 128 tokens 1.76 s). It is mostly
+  the PCIe stream of the CPU experts a ubatch uses: 0.24 s for 1 token and 0.52 s for 4, then
+  ~1.1–1.3 s from about 24 tokens, when nearly every expert is used, plus a few ms a token.
+- **Crossover: batch 40** (`tools/prefill_sweep.py`: the smallest size from which offload is at
+  least as fast at every larger one). At 36 the two are within 0.03 s, inside the offloaded
+  side's spread, so the true crossover is about 36–39. #13's estimate for a 3× faster CPU path
+  (~20) was low because the CPU path got faster with batch size too.
+
+### What the threshold actually moves
+
+`ggml_backend_vk_device_offload_op` compares `ggml_vk_get_op_batch_size(op)` with the threshold:
+the token count for `MUL_MAT_ID` (`ne[2]`), but `ggml_nrows(op)` for any op without a case. The
+expert biases (`blk.N.ffn_{gate,up,down}_exps.bias`) match `--n-cpu-moe`'s pattern, so they sit
+on the CPU with the expert weights, and `build_moe_ffn` adds them with `ggml_add_id`. That op's
+output is `[n_ff, n_expert_used, n_tokens]`, so its rows are 4 × tokens. So:
+- **At 4, every decode token offloaded the bias adds of the 14 CPU layers to the GPU** (4 rows ≥ 4)
+  while the matmuls ran on the CPU: extra graph splits and bias copies on every token.
+- At 40, the bias adds go to the GPU from 10 tokens and the matmuls from 40. The 10–39 mixed range
+  costs ≤ 0.04 s per batch against the pure CPU path (llama-bench below vs the sweep).
+
+llama-bench, `-lm none`, service split and pinning, 5 reps, two rounds (4, 40, then 40, 4),
+service stopped. Seconds per batch, both rounds agreeing to 0.01 s:
+
+| test | min 4 | min 40 |
+|---|--:|--:|
+| pp4 | 0.52 s | **0.17 s** |
+| pp8 | 0.64 s | **0.33 s** |
+| pp16 | 1.08 s | **0.68 s** |
+| pp24 | 1.13 s | **0.93 s** |
+| pp32 | 1.25 s | **1.17 s** |
+| pp39 | **1.34 s** | 1.41 s |
+| pp40 / pp64 | 1.36 / 1.45 s | 1.36 / 1.45 s |
+| tg64 (round 1 / round 2) | 13.46 ± 0.13 / 14.53 ± 0.04 | **16.63 ± 0.03 / 15.16 ± 0.02** |
+
+The tg64 rounds vary as #40's did (memory placement), but 40 is faster in both, by 4–24%.
+
+### Config A/B
+
+`tools/config_ab.py` on the live service config, `GGML_OP_OFFLOAD_MIN_BATCH` set per arm
+(`--config-env`). A watcher logged each server's binary (the deployed patched build) and its
+environment's `GGML_OP_OFFLOAD_MIN_BATCH`: every arm ran its own value.
+
+**Phase 0 session** (20 requests), `--decode-pass --decode-requests 3`, order 4, 40, 40-2, 4-2:
+
+| MIN_BATCH | session TTFT | TTFT median | p90 | cold turn | warm median | warm total | decode (3 req.) | peak VRAM | spill |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| #41 deployed (4) | 193 s | 7.0 s | 18.0 s | 55.6 s | 6.5 s | – | 13.46 tok/s | 7699 MiB | 0 |
+| 4 | 197 s* | 6.6 s | 18.0 s | 55.5 s | 6.3 s | 134.3 s | 12.72 tok/s | 7699 MiB | 0 |
+| **40** | **187 s** | 6.4 s | 17.7 s | 55.2 s | **6.2 s** | **125.0 s** | **14.33 tok/s** | 7699 MiB | 0 |
+| **40-2** | **186 s** | 6.4 s | 17.7 s | 55.0 s | **6.2 s** | **124.9 s** | **15.08 tok/s** | 7699 MiB | 0 |
+| 4-2 | 193 s | 7.0 s | 18.0 s | 55.4 s | 6.5 s | 130.7 s | 12.87 tok/s | 7699 MiB | 0 |
+
+\* The first arm's request 3 (tool-call-only) streamed a token (3.5 s) and no other arm's did;
+without it the 4 arm is 193.7 s, the same as 4-2.
+
+Uncapped decode per request (tok/s): 4: 13.31 / 12.44 / 12.72 and 13.43 / 12.64 / 12.87; 40:
+15.03 / 14.24 / 14.33 and 15.74 / 15.08 / 14.89.
+
+**Phase 1 live recording** (31 requests) through a pre-warm proxy of the harness's own
+(`--prewarm`, on a loopback port; not the live `llama-prewarm` on 8081), `--turn-gap 275` (#37's
+live gap), order 40, 4:
+
+| MIN_BATCH | session TTFT | TTFT median | p90 | cold turn | warm median | warm total | req 28 (29 new tokens) | decode median | pre-warm | spill |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|---|--:|
+| 4 | 228 s | 4.0 s | 12.1 s | 56.4 s | 4.0 s | 171.2 s | 2.7 s | 11.93 tok/s | done, 79.4 s | 0 |
+| **40** | **216 s** | **3.7 s** | 11.8 s | 55.8 s | **3.6 s** | **160.5 s** | **1.9 s** | **14.07 tok/s** | done, 78.8 s | 0 |
+
+(#37 on the stock build: 240 s and 3.1 s for request 28.)
+
+- **Every request is faster at 40**, in both sessions, cold and warm alike: typically by 0.3–0.4 s
+  (range 0.1–0.9 s; Phase 0 requests 1 and 6 and Phase 1 request 28 gain 0.8–0.9 s). No request
+  is slower. Most of it is the 4-token checkpoint batch at the end of each prompt (0.52 → 0.17 s in
+  llama-bench), plus the faster decode steps before the first streamed token.
+- **Session TTFT −5%** on both sessions (Phase 0 193–194 → 186–187 s, Phase 1 live 228 → 216 s),
+  warm-turn total −5–7%. Requests with more than ~40 new tokens prefill on the GPU as before;
+  the cold turn is within 0.5 s.
+- **The pre-warmed reply** (Phase 1 request 28, 29 new tokens after the pre-warm) now prefills on
+  the CPU: 2.7 → 1.9 s. With the pre-warm proxy, that is what a person waits for after reading.
+- **Decode +12–17%** in the replays (12.7–12.9 → 14.3–15.1 tok/s), from keeping the bias adds on
+  the CPU. #40 and #41 measured the patched build at threshold 4, so their replay decode
+  (12.9–13.5) understated it.
+- **No spill**: `spilled_mib` 0, peak VRAM 7699 / 7697 MiB, GTT growth 594 / 581 MiB in every arm,
+  as before.
+
+### Deployed
+
+`/etc/default/llama-server` was copied to `.pre-42` first (sha256 `98956bd1…39a0`, the same file
+as `.post-41`). The new file, also kept as `.post-42` (sha256 `873e2729…7cc1`), differs only in
+the `GGML_OP_OFFLOAD_MIN_BATCH` block: the value 4 → 40 and its comment, as in
+`deploy/llama-server.env.example`. `~/src/pwl-deploy/deploy/install-llama-server.sh`: `OK:
+llama-server is up and healthy at http://100.71.141.80:8080 (ready after 10s)`. The server's
+`/proc/<MainPID>/exe` is the patched build, its environment has `GGML_OP_OFFLOAD_MIN_BATCH=40`,
+the journal has `MXFP4 vec_dot = pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)`, and `/health` answers
+`ok` on 8080 and through `llama-prewarm` on 8081. Rollback test: `.pre-42` and the install
+script (threshold 4, healthy after 10 s), then `.post-42` again (40, healthy after 10 s). README,
+"Live service", has the commands.
+
+### Outage
+
+2026-12-13 PST, with the service back up between runs for 10–30 s at a time:
+- prefill sweeps 13:33:21–13:36:22 and 13:36:49–13:39:10;
+- Phase 0 A/B 13:39:31–13:56:58 and Phase 1 live A/B 13:57:00–14:14:33 (each restores the env
+  file and restarts the unit at the end; sha256 `98956bd1…39a0` after each);
+- llama-bench 14:14:36–14:20:16;
+- the deploy 14:21:09–14:21:21 and the rollback test 14:21:28–14:21:51.
+
+About 48 minutes in all. Afterwards both units were active and `/health` answered `ok` on 8080
+and 8081. Raw outputs are on the Mac Pro in `~/src/pwl-issue42/bench-results/` and `out/`.

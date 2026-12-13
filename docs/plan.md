@@ -3,7 +3,8 @@
 Status: agreed 2026-12-09. Host installed 2026-12-10. Phases 0 and 1 are done. Phase 2's
 pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3's SSSE3 MXFP4 vec_dot
 (#39) passed its gate and ships (2026-12-13, #40): decode 3.1× with the service split (tg64
-4.55 → 14.01 tok/s). The live service runs it since 2026-12-13 (#41; README, "Live service").
+4.55 → 14.01 tok/s). The live service runs it since 2026-12-13 (#41; README, "Live service"),
+with the offload threshold re-tuned for it (#42).
 
 ## Goal
 
@@ -144,15 +145,25 @@ Mac's own startup menu is invisible.
   - **`--load-mode none`** keeps the CPU experts in a pinned `Vulkan_Host` buffer (6.2 GB)
     instead of mmapped pages. That halves the fixed PCIe cost of every offloaded ubatch
     (~2.3 s → ~1.2 s) and lifts pp1024 from 187 to 260 t/s, with no change to decode.
-  - **`GGML_OP_OFFLOAD_MIN_BATCH=4`** (env file). Offloading beats the scalar CPU path from
-    batch 4 once the weights are pinned; the default of 32 was too high. It matters because
-    llama-server always runs a prompt's last 4 tokens as their own batch (for a checkpoint).
-    Batch 1 (decode) stays on the CPU.
-  - Together, on the Phase 0 session: warm-turn TTFT median 9.1 → 6.9 s, session TTFT total
-    259 → 202 s.
+  - **`GGML_OP_OFFLOAD_MIN_BATCH`** (env file) is the smallest batch whose ops on the CPU
+    experts run on the GPU. It matters because llama-server always runs a prompt's last 4
+    tokens as their own batch (for a checkpoint).
+    - **#13 set it to 4**: offloading beat the scalar CPU path from batch 4 once the weights
+      were pinned; the default of 32 was too high. With `--load-mode none`, on the Phase 0
+      session: warm-turn TTFT median 9.1 → 6.9 s, session TTFT total 259 → 202 s.
+    - **#42 set it to 40** (`docs/bench/phase3.md`, "Offload threshold re-tuned"). With the
+      SSSE3 vec_dot the CPU path takes 0.17 s for 4 tokens and 1.13 s for 32, against 0.52 s and
+      1.24 s for an offloaded ubatch, so the crossover moved to about 36–40 (sweep: 40). The 4-token
+      checkpoint batch and short replies (e.g. a pre-warmed turn's 29 new tokens: 2.7 → 1.9 s)
+      now stay on the CPU. Session TTFT −5% on both recorded sessions (Phase 0 193 → 186 s,
+      Phase 1 live through a pre-warm proxy 228 → 216 s), every request faster, no spill.
+    - **The threshold also decides where decode's expert-bias adds run.** Vulkan sizes ops
+      other than matmuls by their rows, and `ggml_add_id` on the CPU-resident `*_exps.bias` has
+      4 (experts) × tokens of them, so at 4 every decode token sent those adds to the GPU. At 40
+      they stay on the CPU: replay decode 12.7–12.9 → 14.3–15.1 tok/s. Keep the threshold above
+      4 × the decode batch; recheck it after a llama.cpp bump changes `offload_op`.
   - The old explanation (100–600-token turns falling below the offload threshold) was wrong:
-    they were already offloaded. Phase 3 kernels should move the crossover up, so re-run
-    `bench/phase1/prefill-sweep.sh` after them.
+    they were already offloaded.
   - The chat template's `Current date:` line is pinned (#11), because the stock gpt-oss template
     calls `strftime_now` at every render and the new date invalidates the whole cache at midnight.
     No kwarg can override it, so `deploy/gpt-oss-pinned-date.jinja` is the stock GGUF template
@@ -170,7 +181,9 @@ Mac's own startup menu is invisible.
   - **No `--numa`**: Linux sees one node (no SRAT), and every ggml NUMA path is gated on
     more than one node, so `--numa distribute` is a no-op. Socket-local placement needs the
     firmware fix (Phase 5).
-  - No `-tb`: with offload from batch 4, the CPU only runs batches of 1–3 tokens.
+  - No `-tb`: with offload from batch 4, the CPU only ran batches of 1–3 tokens. Since #42
+    (threshold 40) it runs the expert matmuls of batches up to 39 (from 10 tokens the bias adds
+    go to the GPU); `-tb` wasn't re-measured.
   - `--load-mode none` (#13) confirmed: cold load 49 s vs 56 s with mmap, warm restart
     8.5 s vs 6.6 s. It costs 6.6 GiB of pinned GTT memory, which RSS doesn't show, against
     6.7 GiB of reclaimable page cache under mmap. No pressure on 124 GiB.
@@ -363,6 +376,12 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      session TTFT 193 s, warm median 6.5 s, cold turn 55.6 s, decode 13.46 tok/s (3-request
      median of the server's rate), peak VRAM 7699 MiB, no spill (`docs/bench/phase3.md`,
      "Deployed").
+   - **Offload threshold re-tuned (#42, 2026-12-13): `GGML_OP_OFFLOAD_MIN_BATCH` 4 → 40,
+     deployed.** The prefill sweep's crossover moved from 4 to 40. Phase 0 replay: session TTFT
+     193–194 → 186–187 s, warm median 6.5 → 6.2 s, cold turn 55.4 → 55.1 s, decode 12.7–12.9 →
+     14.3–15.1 tok/s (at 4 the expert-bias adds of every decode token were offloaded), no spill.
+     So the Phase 3 decode baseline in the service is ~14–15 tok/s, not 13. The `--n-cpu-moe`
+     A/B is still to re-run.
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
    After Phase 3 it is under 0.3% of decode samples (#40), so this phase is likely to be
    reordered or dropped.
