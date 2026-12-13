@@ -113,6 +113,7 @@ class _Inflight:
     def __init__(self, messages, conn):
         self.messages, self.conn = messages, conn
         self.cancelled = False
+        self.joined_at = None  # monotonic arrival of a request that waits for it
         self.done = threading.Event()
 
     def cancel(self):
@@ -131,7 +132,11 @@ class Prewarmer:
     `log` gets one dict per pre-warm, whose "event" is prewarm_done,
     prewarm_failed, prewarm_cancelled (a request that doesn't continue it
     arrived while it ran) or prewarm_skipped (a client request arrived before
-    it was sent)."""
+    it was sent). One of these four per turn end. A prewarm_done is followed
+    by prewarm_reused_unfinished when the next turn arrived while it was
+    still running, waited for it and reused it; its wait_s is how long that
+    turn waited (from its arrival to the pre-warm's end). Every field but
+    "event" is a number: no prompt text."""
 
     # How long a cancelling request waits for the pre-warm thread to let go.
     CANCEL_WAIT_S = 2.0
@@ -149,10 +154,15 @@ class Prewarmer:
     def request_arrived(self, path, request):
         if path != CHAT_PATH:
             return
+        now = time.monotonic()
         with self._lock:
             self._requests += 1
             inflight = self._inflight
-        if inflight is not None and not extends(inflight.messages, request):
+            if inflight is not None and extends(inflight.messages, request):
+                if inflight.joined_at is None:
+                    inflight.joined_at = now
+                return
+        if inflight is not None:
             inflight.cancel()
             inflight.done.wait(self.CANCEL_WAIT_S)
 
@@ -213,8 +223,14 @@ class Prewarmer:
                 inflight = self._inflight = _Inflight(next_messages(request, answer), conn)
             result = self._post(conn, "/completion",
                                 {"prompt": prompt, "n_predict": 0, "cache_prompt": True})
+            finished = time.monotonic()
             self._emit("prewarm_done", t0, prompt_chars=len(prompt),
                        timings=result.get("timings"))
+            with self._lock:
+                joined_at = inflight.joined_at
+            if joined_at is not None:
+                self.log({"event": "prewarm_reused_unfinished", "ts": time.time(),
+                          "wait_s": round(finished - joined_at, 3)})
         except Exception as e:  # a pre-warm must never take the proxy down
             if inflight is not None and inflight.cancelled:
                 self._emit("prewarm_cancelled", t0)
@@ -248,19 +264,29 @@ def json_line_log(f):
     return log
 
 
-def main():
+def build(argv, stderr=sys.stderr):
+    """The proxy server and its Prewarmer from a command line, not started.
+    Without --record nothing is recorded, and without --log the events go to
+    `stderr`, which under systemd is the journal: then the proxy writes
+    nothing to disk."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--listen", default="127.0.0.1:8081")
     ap.add_argument("--upstream", default="http://127.0.0.1:8080")
-    ap.add_argument("--record", default=None, help="also record the session (recproxy JSONL)")
+    ap.add_argument("--record", default=None,
+                    help="also record the session (recproxy JSONL; holds prompt text)")
     ap.add_argument("--log", default=None, help="pre-warm log, JSON lines (default stderr)")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     host, port = a.listen.rsplit(":", 1)
-    log_file = open(a.log, "a") if a.log else sys.stderr
+    log_file = open(a.log, "a") if a.log else stderr
     prewarmer = Prewarmer(a.upstream, json_line_log(log_file))
     server = make_prewarm_proxy((host, int(port)), a.upstream, a.record, prewarmer)
-    print(f"pre-warming {a.listen} -> {a.upstream}"
-          + (f", recording into {a.record}" if a.record else ""), file=sys.stderr, flush=True)
+    print(f"pre-warming {host}:{server.server_port} -> {a.upstream}"
+          + (f", recording into {a.record}" if a.record else ""), file=stderr, flush=True)
+    return server, prewarmer
+
+
+def main(argv=None):
+    server, _ = build(argv)
     server.serve_forever()
 
 

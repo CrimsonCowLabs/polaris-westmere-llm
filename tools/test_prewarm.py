@@ -1,13 +1,16 @@
+import io
 import json
+import os
 import select
+import tempfile
 import threading
 import time
 import unittest
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from prewarm import (Prewarmer, cut_prompt, extends, make_prewarm_proxy, next_messages,
-                     template_body, turn_answer)
+from prewarm import (Prewarmer, build, cut_prompt, extends, make_prewarm_proxy,
+                     next_messages, template_body, turn_answer)
 
 
 def sse(obj) -> bytes:
@@ -182,6 +185,7 @@ class FakeUpstream:
     def __init__(self):
         self.stream = final_answer_stream("Done.\n")
         self.template_status = 200
+        self.completion_status = 200
         self.template_gate = threading.Event()
         self.template_gate.set()
         self.completion_gate = threading.Event()
@@ -232,7 +236,11 @@ class FakeUpstream:
                     up.events.append(("completion-end", time.time(),
                                       {"hung_up": hung_up}))
                     up.completion_ended.set()
-                    if not hung_up:
+                    if hung_up:
+                        pass
+                    elif up.completion_status != 200:
+                        self.reply(up.completion_status, {"error": "boom"})
+                    else:
                         self.reply(200, {"content": "", "timings": {"prompt_n": 30,
                                                                      "cache_n": 12}})
 
@@ -365,7 +373,80 @@ class PrewarmProxy(unittest.TestCase):
         client.join(5)
         self.wait_idle()
         self.assertFalse(self.up.completion_end()["hung_up"])
+        self.assertEqual(self.events(), ["prewarm_done", "prewarm_reused_unfinished"])
+
+    def test_a_turn_that_reuses_an_unfinished_prewarm_logs_how_long_it_waited(self):
+        req = turn_request()
+        self.up.completion_gate.clear()
+        self.post(req)
+        self.assertTrue(self.up.completion_started.wait(5))
+        self.up.stream = TOOL_CALL_STREAM
+        nxt = dict(req, messages=next_messages(req, "Done.\n")
+                   + [{"role": "user", "content": "now docs"}])
+        client = threading.Thread(target=self.post, args=(nxt,))
+        client.start()
+        time.sleep(0.3)
+        self.up.completion_gate.set()
+        client.join(5)
+        self.wait_idle()
+        self.assertEqual(self.events(), ["prewarm_done", "prewarm_reused_unfinished"])
+        reused = self.log[1]
+        self.assertEqual(set(reused), {"event", "ts", "wait_s"})
+        self.assertGreaterEqual(reused["wait_s"], 0.25)
+        self.assertLess(reused["wait_s"], 3)
+
+    def test_a_turn_after_the_prewarm_finished_logs_no_reuse_event(self):
+        req = turn_request()
+        self.post(req)
+        self.wait_idle()
+        self.up.stream = TOOL_CALL_STREAM
+        self.post(dict(req, messages=next_messages(req, "Done.\n")
+                       + [{"role": "user", "content": "now docs"}]))
+        self.wait_idle()
         self.assertEqual(self.events(), ["prewarm_done"])
+
+    def test_a_turn_waiting_on_a_prewarm_that_fails_logs_no_reuse_event(self):
+        req = turn_request()
+        self.up.completion_gate.clear()
+        self.up.completion_status = 500
+        self.post(req)
+        self.assertTrue(self.up.completion_started.wait(5))
+        self.up.stream = TOOL_CALL_STREAM
+        nxt = dict(req, messages=next_messages(req, "Done.\n")
+                   + [{"role": "user", "content": "now docs"}])
+        client = threading.Thread(target=self.post, args=(nxt,))
+        client.start()
+        time.sleep(0.1)
+        self.up.completion_gate.set()
+        client.join(5)
+        self.wait_idle()
+        self.assertEqual(self.events(), ["prewarm_failed"])
+
+    def test_done_and_reuse_events_carry_numbers_only(self):
+        secret = "SECRET-PROMPT-TEXT"
+        req = turn_request(messages=[{"role": "user", "content": secret}])
+        self.up.stream = final_answer_stream(secret)
+        self.up.completion_gate.clear()
+        self.post(req)
+        self.assertTrue(self.up.completion_started.wait(5))
+        self.up.stream = TOOL_CALL_STREAM
+        nxt = dict(req, messages=next_messages(req, secret)
+                   + [{"role": "user", "content": secret}])
+        client = threading.Thread(target=self.post, args=(nxt,))
+        client.start()
+        time.sleep(0.1)
+        self.up.completion_gate.set()
+        client.join(5)
+        self.wait_idle()
+        self.assertEqual(self.events(), ["prewarm_done", "prewarm_reused_unfinished"])
+        self.assertNotIn(secret, json.dumps(self.log))
+
+        def numbers(v):
+            if isinstance(v, dict):
+                return all(numbers(x) for x in v.values())
+            return isinstance(v, (int, float)) and not isinstance(v, bool)
+        for e in self.log:
+            self.assertTrue(all(numbers(v) for k, v in e.items() if k != "event"), e)
 
     def test_a_request_that_does_not_continue_the_prewarm_cancels_it_first(self):
         self.up.completion_gate.clear()
@@ -398,6 +479,36 @@ class PrewarmProxy(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.up.paths().count("/apply-template"), 2)
         self.assertEqual(self.up.paths().count("/completion"), 2)
+
+
+class RecordingOff(unittest.TestCase):
+    """The service's command line: no --record, no --log."""
+
+    def test_writes_nothing_to_disk_and_only_events_to_stderr(self):
+        up = FakeUpstream()
+        self.addCleanup(up.close)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cwd = os.getcwd()
+        os.chdir(tmp.name)
+        self.addCleanup(os.chdir, cwd)
+        err = io.StringIO()
+        server, prewarmer = build(["--listen", "127.0.0.1:0", "--upstream", up.url], err)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/v1/chat/completions" % server.server_port,
+            data=json.dumps(turn_request()).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp.read()
+        self.assertTrue(prewarmer.wait_idle(5))
+        self.assertEqual(os.listdir(tmp.name), [])
+        lines = err.getvalue().splitlines()
+        self.assertTrue(lines[0].startswith("pre-warming "), lines[0])
+        self.assertNotIn("recording", lines[0])
+        self.assertEqual([json.loads(l)["event"] for l in lines[1:]], ["prewarm_done"])
 
 
 if __name__ == "__main__":
