@@ -1070,6 +1070,96 @@ wait at most the batch in progress (~4.4 s, above).
   unchanged and the template keeps rendering a non-last final answer without its reasoning.
   An OpenCode or template change needs the offline check rerun.
 
+#### Live session on the deployed fix (#35)
+
+**Turn 2 stays warm in real use.** Recorded 2026-12-13 by following `docs/bench/phase1-live.md`
+with the same two-turn task, on the deployed service: the patched build with the SSSE3 kernel
+(#41), `GGML_OP_OFFLOAD_MIN_BATCH=40` (#42), `--ctx-checkpoints 64` (#33, #34), behind the
+pre-warm proxy (#37, #38), through `tools/recproxy.py` on 8082. **OpenCode 2.5.1**, not 1.19.6:
+it is what's used day to day, so the session checks that setup. OpenCode 2.x only reads
+`OPENCODE_CONFIG` with `--standalone` (runbook, step 3). Turn 1 is requests 1–39 and turn 2 is
+40–42. All 42 requests completed, with no history rewrites. The fdinfo gap after the session was
+0 MiB.
+
+`python3 tools/session_report.py bench-results/sessions/issue35-live.jsonl`:
+
+| # | TTFT s | cached | new prompt | prefill t/s | gen tok | decode t/s |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 39.2 | 0 | 8365 | 215 | 53 | 15.02 |
+| 2 | 2.5 | 8388 | 90 | 40 | 36 | 15.28 |
+| 3 | 10.2 | 8489 | 1773 | 179 | 42 | 15.20 |
+| 4 | 15.3 | 10274 | 2314 | 154 | 669 | 15.11 |
+| 5 | 2.4 | 13216 | 54 | 27 | 369 | 14.56 |
+| 6 | 2.6 | 13583 | 84 | 37 | 64 | 15.01 |
+| 7 | 7.9 | 13703 | 1018 | 135 | 308 | 15.02 |
+| 8 | 3.4 | 14842 | 215 | 69 | 84 | 14.93 |
+| 9 | 2.5 | 15090 | 74 | 33 | 94 | 14.95 |
+| 10 | 2.9 | 15180 | 106 | 41 | 89 | 14.94 |
+| 11 | 2.6 | 15305 | 92 | 39 | 118 | 14.97 |
+| 12 | 2.9 | 15426 | 113 | 44 | 453 | 14.93 |
+| 13 | 4.5 | 15651 | 370 | 89 | 120 | 14.89 |
+| 14 | 7.6 | 16111 | 890 | 122 | 631 | 14.90 |
+| 15 | 5.9 | 17049 | 608 | 109 | 127 | 14.86 |
+| 16 | 5.9 | 17754 | 592 | 107 | 644 | 14.86 |
+| 17 | 6.3 | 18407 | 628 | 106 | 184 | 14.64 |
+| 18 | 2.8 | 19189 | 84 | 34 | 606 | 14.78 |
+| 19 | 6.4 | 19295 | 628 | 104 | 76 | 14.89 |
+| 20 | 6.2 | 19975 | 592 | 101 | 107 | 14.80 |
+| 21 | 2.7 | 20628 | 70 | 30 | 86 | 14.77 |
+| 22 | 2.9 | 20709 | 100 | 39 | 85 | 14.50 |
+| 23 | 2.8 | 20819 | 96 | 39 | 79 | 14.67 |
+| 24 | 1.7 | 20993 | 24 | 19 | 67 | 14.66 |
+| 25 | 1.5 | 21083 | 24 | 21 | 67 | 14.68 |
+| 26 | 1.5 | 21173 | 24 | 21 | 79 | 14.67 |
+| 27 | 1.5 | 21275 | 24 | 21 | 67 | 14.70 |
+| 28 | 1.5 | 21365 | 24 | 21 | 65 | 14.65 |
+| 29 | 1.5 | 21453 | 24 | 21 | 85 | 14.67 |
+| 30 | 1.5 | 21561 | 24 | 21 | 65 | 14.69 |
+| 31 | 1.6 | 21649 | 24 | 21 | 65 | 14.50 |
+| 32 | 1.5 | 21737 | 24 | 21 | 77 | 14.58 |
+| 33 | 1.6 | 21837 | 24 | 21 | 97 | 14.75 |
+| 34 | 1.6 | 21957 | 24 | 21 | 97 | 14.57 |
+| 35 | 1.6 | 22077 | 24 | 21 | 48 | 14.35 |
+| 36 | 2.6 | 22111 | 62 | 28 | 45 | 14.75 |
+| 37 | 6.4 | 22188 | 576 | 97 | 246 | 14.55 |
+| 38 | 2.8 | 22952 | 80 | 33 | 516 | 14.54 |
+| 39 | 6.8 | 23518 | 588 | 93 | 909 | 14.57 |
+| 40 | 1.8 | 21435 | 29 | 21 | 390 | 14.84 |
+| 41 | 5.0 | 21499 | 375 | 82 | 39 | 14.40 |
+| 42 | 2.7 | 21884 | 65 | 29 | 79 | 14.85 |
+
+```text
+requests 42 · TTFT median 2.8 s, max 39.2 s, total 195 s · decode median 14.76 tok/s
+warm turns 41: TTFT median 2.7 s, total 156.2 s · new tokens median 84 · prefill median 37.0 t/s
+first turn #1: TTFT 39.2 s, prefill 38.9 s, wait 0.3 s (+1%)
+history rewrites: none
+```
+
+Against the Phase 1 live session (above):
+
+| | Phase 1 live (1.19.6) | #35 (2.5.1) |
+|---|--:|--:|
+| turn 2's first request | #28: 0 cached, 21 374 new, 123.7 s | #40: 21 435 cached, 29 new, **1.8 s** |
+| session TTFT total | 335 s | 195 s |
+| warm-turn median | 3.9 s | 2.7 s |
+| cold first turn | 56.7 s (11 692 tokens) | 39.2 s (8 365 tokens) |
+| decode median | 4.60 tok/s | **14.76 tok/s** |
+
+- **The pre-warm made turn 2 warm.** The prompt still shrinks at the turn boundary, as in #23
+  (request 39 had 23 518 cached tokens, request 40's prompt is 21 464), but the pre-warm had
+  already prefilled the new prefix: its `prewarm_done` event (`elapsed_s` 97.2, `cache_n` 6 316,
+  `prompt_n` 15 119) ends at exactly the 21 435 tokens request 40 found cached. Turn 1's answer
+  finished about 303 s before turn 2 was sent, so the pre-warm was done 206 s before it arrived.
+  A second `prewarm_done` (5.8 s) after turn 2 prepared a third turn that wasn't sent.
+- **OpenCode 2.5.1 still resends turn 1's answer in the form the pre-warm expects** (#37's
+  offline check was on 1.19.6), shown by the 29-token request.
+- **Decode is Phase 3's**: 14.4–15.3 tok/s on every request, matching the replays (#42,
+  14.3–15.1), against 4.5–4.6 in Phase 1.
+- **The cold-turn and total TTFT rows are not like for like.** OpenCode 2.5.1's first prompt is
+  8 365 tokens against 1.19.6's 11 692, and the session has 42 requests against 31. Prefill
+  speed on the cold turn is the same (215 vs 209 t/s). Turn 2, decode and the warm median
+  compare directly.
+
 ### Code follow-ups (Phase 2–7)
 
 Phase 1 needed no code. The findings that will need code, and where they are linked:

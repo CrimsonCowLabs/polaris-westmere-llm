@@ -96,8 +96,14 @@ rm -rf /tmp/pwl-live && mkdir -p /tmp/pwl-live
 git -C "$REPO" archive 0dbd319 tools | tar -x -C /tmp/pwl-live
 cd /tmp/pwl-live/tools
 MACPRO_HOST=<macpro-tailscale-host> MACPRO_PORT=8082 \
-  OPENCODE_CONFIG="$REPO/deploy/opencode.json" opencode
+  OPENCODE_CONFIG="$REPO/deploy/opencode.json" opencode --standalone
 ```
+
+**OpenCode 2.x: add `--standalone`** (`... opencode --standalone`). The 2.x TUI connects to a
+background server started earlier with its own environment, so without it `OPENCODE_CONFIG` and
+`MACPRO_*` never reach the server, and the TUI falls back to OpenCode's default hosted model
+(seen in #35). `opencode models --standalone` with the same variables should list
+`macpro/gpt-oss-20b`.
 
 Set `MACPRO_PORT=8082` on this command line only: your everyday setting stays 8081.
 `deploy/opencode.json` selects `macpro/gpt-oss-20b` and disables the title agent (#10).

@@ -142,6 +142,9 @@ Mac's own startup menu is invisible.
     - This makes the template option (#36) unnecessary whenever the user takes longer than
       the pre-warm (~80 s here) to reply. #36 would only help faster replies, at the cost of
       a quality gate and more context.
+    - **Confirmed live (#35, 2026-12-13, OpenCode 2.5.1):** turn 2's first request found
+      21 435 tokens cached and took 1.8 s (Phase 1 live: 0 cached, 123.7 s); decode 14.8 tok/s,
+      warm median 2.7 s (`docs/bench/phase1.md`, "Live session on the deployed fix (#35)").
   - `--cache-ram` ≈ 32 GB.
 - Small-batch prefill (#13, `docs/bench/phase1.md`):
   - **`--load-mode none`** keeps the CPU experts in a pinned `Vulkan_Host` buffer (6.2 GB)
