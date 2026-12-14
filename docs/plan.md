@@ -5,7 +5,8 @@ pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3's SSSE3 M
 (#39) passed its gate and ships (2026-12-13, #40): decode 3.1× with the service split (tg64
 4.55 → 14.01 tok/s). The live service runs it since 2026-12-13 (#41; README, "Live service"),
 with the offload threshold re-tuned for it (#42) and the `--n-cpu-moe 14 -ub 2048` split
-re-checked (#43, no change).
+re-checked (#43, no change). Next (2026-12-13): a decode thread/barrier re-tune (#44), then
+Phase 7 starting with profiling (#45); see Roadmap.
 
 ## Goal
 
@@ -395,12 +396,28 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      layer buys fell from ~14 to ~2 ms a token, while n 13's ub 1024 still costs 4–6% of session
      TTFT and 7 s per cold turn; n 15 is slower in both, and no larger ubatch fits beside it
      (Decisions, "VRAM fit").
-4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
-   After Phase 3 it is under 0.3% of decode samples (#40), so this phase is likely to be
-   reordered or dropped.
+4. ~~**SSE `quantize_row_q8_0`**~~: **dropped (#5, 2026-12-13).** After Phase 3 it is under 0.3%
+   of decode samples (#40). Batched quantization for CPU-side batches moves into Phase 6.
 5. **NUMA-aware weight placement**: socket-local experts/rows; llama.cpp only pins threads.
-6. **SSSE3 weight repack + medium-batch GEMM tile** for CPU-side batches.
+   **Parked, firmware-gated (#6):** Linux sees one NUMA node (no SRAT). The likely route is an
+   SRAT injected by OpenCore, which touches the boot chain, so it is a human step at the
+   machine, never an agent's. Revisit after Phase 7, and only if #44's perf data still points
+   at memory placement.
+6. **SSSE3 weight repack + medium-batch GEMM tile** for CPU-side batches, now every batch under
+   40 tokens (#42), including batched `quantize_row_q8_0` (from #5).
 7. **Polaris Vulkan tuning** for prefill. The current GCN tuning was picked on Vega 20.
+
+**Order after Phase 3** (decided 2026-12-13 from #40–#43). TTFT comes first, and it is now all GPU
+prefill (Phase 0 cold turn ~55 s, warm median ~6 s); decode is ~14–15 tok/s.
+1. **Decode thread/barrier re-tune (#44).** libgomp barrier waiting is 40% of decode samples,
+   next after vec_dot (49%). `-t 12` was chosen on the scalar kernel. Thread count, OpenMP vs
+   ggml's threadpool, wait policy. Cheap config/build A/Bs.
+2. **Phase 7, starting with profiling (#45).** Break a cold turn's prefill down by Vulkan op and
+   PCIe transfer, then file tuning tickets from the ranking: per-device tuning patches first,
+   shader rewrites only if one op dominates and tuning can't fix it. Phase 7 changes numerics,
+   so the KL gate is a real check there.
+3. **Phase 6** (#7), including batched quantization.
+4. **Phase 5** (#6), firmware-gated as above.
 
 Expectations (estimates, not measurements):
 - Prefill is won mainly by the GPU plus prompt caching. A 4k-token prompt is about 2 min of CPU
