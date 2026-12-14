@@ -5,7 +5,10 @@ as Phase 0 (`docs/bench/phase0.md`, "Headline"). Agents don't run this session: 
 OpenCode with edit and bash permissions, so a person drives it.
 
 This version is for #35: confirm in real use that turn 2 stays warm on the deployed fix,
-llama-server with `--ctx-checkpoints 64` (#33, #34) behind the pre-warm proxy (#37, #38). The
+llama-server with `--ctx-checkpoints 64` (#33, #34) behind the pre-warm proxy (#37, #38). Since
+2026-12-13 the deployed service is also Phase 3's: the patched build with the SSSE3 kernel
+(#41) and `GGML_OP_OFFLOAD_MIN_BATCH=40` (#42), so the session is also the first live
+measurement of Phase 3. The
 Phase 1 live session (#16) used an earlier version of this runbook, which applied the combined
 Phase 1 config by hand; see this file's git history. Don't follow that version any more: its
 step 1 overwrites the live env file and `/etc/default/llama-server.phase0`.
@@ -40,10 +43,13 @@ diff <(grep -vE '^(#|$|LLAMA_HOST=)' ~/src/pwl-deploy/deploy/llama-server.env.ex
      <(sudo grep -vE '^(#|$|LLAMA_HOST=)' /etc/default/llama-server) && echo SAME
 
 systemctl is-active llama-server llama-prewarm                     # active, active
-readlink /proc/$(systemctl show -p MainPID --value llama-server)/exe
-#   /home/aaron/src/pwl-deploy/build/llama-stock/bin/llama-server
-tr '\0' '\n' < /proc/$(systemctl show -p MainPID --value llama-server)/cmdline \
-  | grep -A1 -- --ctx-checkpoints                                   # --ctx-checkpoints, 64
+pid=$(systemctl show -p MainPID --value llama-server)
+readlink /proc/$pid/exe
+#   /home/aaron/src/pwl-deploy/build/llama-patched/bin/llama-server   (since #41)
+tr '\0' '\n' < /proc/$pid/cmdline | grep -A1 -- --ctx-checkpoints  # --ctx-checkpoints, 64
+sudo tr '\0' '\n' < /proc/$pid/environ | grep MIN_BATCH            # GGML_OP_OFFLOAD_MIN_BATCH=40
+journalctl -u llama-server -o cat -n 400 --no-pager | grep -m1 pwl_vec_dot
+#   ... MXFP4 vec_dot = pwl_vec_dot_mxfp4_q8_0 (pwl-kernels)
 curl -s "http://$ip:8080/health"; echo                             # {"status":"ok"}
 curl -s "http://$ip:8081/health"; echo                             # {"status":"ok"} via the proxy
 grep -c current_date <(curl -s "http://$ip:8080/props")            # >= 1: pinned template
@@ -53,7 +59,9 @@ python3 tools/template_check.py --expect identical "http://$ip:8080" "http://$ip
 ```
 
 If any check fails, fix the deploy first (README, "Live service"); don't record on a config
-that isn't the deployed one.
+that isn't the deployed one. If only `SAME` fails, check that `~/src/pwl-deploy` is at current
+main (`git -C ~/src/pwl-deploy pull --ff-only`): a config change deployed after the clone's
+last pull leaves its example behind the live file.
 
 ## 2. Start the recording proxy (host)
 
@@ -162,8 +170,9 @@ In `docs/bench/phase1.md`, add a "Live session on the deployed fix (#35)" sectio
 1. Paste the `session_report.py` table.
 2. Add a comparison with the Phase 1 live session ("Phase 1 roll-up (#16)" → "Live session"):
    turn 2's first request (cached tokens and TTFT; Phase 1: 0 cached, 123.7 s), the session's
-   total TTFT (Phase 1: 335 s), the warm-turn median, the cold first turn and the decode
-   median, from `session_report.py`'s summary lines.
+   total TTFT (Phase 1: 335 s), the warm-turn median (Phase 1: 3.9 s), the cold first turn and
+   the decode median (Phase 1: 4.60 tok/s), from `session_report.py`'s summary lines. Name the
+   OpenCode version used (Phase 0 and Phase 1: 1.19.6).
 3. Add the pre-warm event for the turn boundary (`elapsed_s`, and whether turn 2 reused it)
    and the fdinfo result.
 4. Tick #35's criteria and close #23 with the result, as #35 says.
