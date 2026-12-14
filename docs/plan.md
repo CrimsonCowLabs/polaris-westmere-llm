@@ -4,7 +4,8 @@ Status: agreed 2026-12-09. Host installed 2026-12-10. Phases 0 and 1 are done. P
 pipeline passed its gate on the scalar port (2026-12-11, #30). Phase 3's SSSE3 MXFP4 vec_dot
 (#39) passed its gate and ships (2026-12-13, #40): decode 3.1× with the service split (tg64
 4.55 → 14.01 tok/s). The live service runs it since 2026-12-13 (#41; README, "Live service"),
-with the offload threshold re-tuned for it (#42).
+with the offload threshold re-tuned for it (#42) and the `--n-cpu-moe 14 -ub 2048` split
+re-checked (#43, no change).
 
 ## Goal
 
@@ -200,6 +201,15 @@ Mac's own startup menu is invisible.
     #16 weighed it on top of the combined config and on both sessions: +2–10% decode, +5%
     session TTFT, and a cold turn 7 s slower. The decision stands. Revisit after Phase 3 or
     Phase 7 changes the cost per ubatch.
+  - **Re-run on the SSSE3 kernel (#43, `docs/bench/phase3.md`): no change.** Deployed patched
+    build, `GGML_OP_OFFLOAD_MIN_BATCH=40`, both sessions, two interleaved rounds. A layer's
+    experts on the GPU now save ~0.5 tok/s of decode (14.9 → 15.4) but only ~2 ms of a ~67 ms
+    token (Phase 1: ~0.3 tok/s, ~14 ms), i.e. +3% instead of +7%. n 13 / ub 1024 still costs
+    +4–6% session TTFT, +7 s on the cold turn and +2.5 s on the summary request. n 15 at
+    ub 2048 is slower in TTFT (−0.5 to +4%) and decode (−3%), and the larger ubatch it could
+    afford doesn't fit at 61k: ub 3072 (`-b 3072`) spills 1015 MiB, ub 4096 945 MiB (device
+    lost). At 61k: n 14 7779 MiB, n 13 / ub 1024 7866, n 15 / ub 2048 7360, all fdinfo gap 0.
+    Phase 7 (#8) is the next reason to revisit.
   - `--n-cpu-moe 12 -ub 512`: +14% decode, +22% session TTFT.
   - Spill check under `--load-mode none`: the amdgpu fdinfo gap (`amd-requested-vram` >
     `drm-memory-vram`). GTT grows ~594 MiB during every replay by request, the fitting
@@ -380,8 +390,11 @@ Each phase is gated on benchmarks. Reorder if the data says so.
      deployed.** The prefill sweep's crossover moved from 4 to 40. Phase 0 replay: session TTFT
      193–194 → 186–187 s, warm median 6.5 → 6.2 s, cold turn 55.4 → 55.1 s, decode 12.7–12.9 →
      14.3–15.1 tok/s (at 4 the expert-bias adds of every decode token were offloaded), no spill.
-     So the Phase 3 decode baseline in the service is ~14–15 tok/s, not 13. The `--n-cpu-moe`
-     A/B is still to re-run.
+     So the Phase 3 decode baseline in the service is ~14–15 tok/s, not 13.
+   - **`--n-cpu-moe` / ubatch re-run (#43): no change, n 14 / ub 2048 stays.** The decode a
+     layer buys fell from ~14 to ~2 ms a token, while n 13's ub 1024 still costs 4–6% of session
+     TTFT and 7 s per cold turn; n 15 is slower in both, and no larger ubatch fits beside it
+     (Decisions, "VRAM fit").
 4. **SSE `quantize_row_q8_0`**: activations are quantized once per token, currently scalar.
    After Phase 3 it is under 0.3% of decode samples (#40), so this phase is likely to be
    reordered or dropped.

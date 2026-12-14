@@ -10,7 +10,10 @@
 #   bench/phase1/vram-fit.sh OUT_DIR 'NAME|OVERRIDES' ...
 #   e.g. bench/phase1/vram-fit.sh bench-results/vram-fit 'q8-ub1024-n11|-ctk q8_0 -ctv q8_0 -ub 1024 --n-cpu-moe 11'
 # Env: PROMPT_TOKENS (approx. prompt length, default 16000), PROMPT_FILE (text to
-# cut it from; default the llama.cpp docs and sources, repeated as needed).
+# cut it from; default the llama.cpp docs and sources, repeated as needed),
+# GGML_OP_OFFLOAD_MIN_BATCH (default 40, the service's value since #42; #15 ran 4),
+# LLAMA_SERVER (default the hand-built stock server; the service runs
+# ~/src/pwl-deploy/build/llama-patched/bin/llama-server, #41).
 # VRAM use keeps growing with context depth, so confirm a candidate near full
 # context too: PROMPT_TOKENS=56000 is ~61k tokens of the default text (#15).
 set -euo pipefail
@@ -21,6 +24,7 @@ SRC=${LLAMA_SRC:-$HOME/src/llama.cpp}
 UNIT=${LLAMA_UNIT:-llama-server}
 PORT=${PORT:-18080}
 TOKENS=${PROMPT_TOKENS:-16000}
+MIN_BATCH=${GGML_OP_OFFLOAD_MIN_BATCH:-40}
 # The #14 service flags, minus the chat-template flags (no effect on memory).
 BASE=(-a gpt-oss-20b -c 65536 -ngl 99 --n-cpu-moe 14 -t 12 -C 0xfff --cpu-strict 1
       -b 2048 -ub 2048 --parallel 1 --cache-ram 32768 --metrics --load-mode none)
@@ -81,7 +85,7 @@ for spec in "$@"; do
     i=$(( i + 1 + (${#val} > 0) ))
   done
   echo "== $name: ${args[*]}" >&2
-  GGML_OP_OFFLOAD_MIN_BATCH=4 "$SERVER" --host 127.0.0.1 --port "$PORT" -m "$MODEL" \
+  GGML_OP_OFFLOAD_MIN_BATCH=$MIN_BATCH "$SERVER" --host 127.0.0.1 --port "$PORT" -m "$MODEL" \
     "${args[@]}" -lv 4 > "$OUT/server-$name.log" 2>&1 &
   PID=$!
   healthy=

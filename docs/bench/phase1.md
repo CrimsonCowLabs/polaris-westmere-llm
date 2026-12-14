@@ -613,7 +613,8 @@ Peak VRAM at 61k (#15) rises from 7766 to 7956 MiB.
   not just a slowdown (#15).
 - **Revisit when the cost per ubatch changes.** Phase 7 (#8) may make the PCIe stream cheaper,
   and Phase 3 (#4) kernels shrink the decode gain from each layer moved to the GPU. Rerun this
-  A/B and `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh` then.
+  A/B and `PROMPT_TOKENS=56000 bench/phase1/vram-fit.sh` then. #43 did, after Phase 3
+  (`docs/bench/phase3.md`): the decision stands.
 
 `deploy/llama-server.env.example` is unchanged: it is the combined Phase 1 config.
 

@@ -552,3 +552,118 @@ script (threshold 4, healthy after 10 s), then `.post-42` again (40, healthy aft
 
 About 48 minutes in all. Afterwards both units were active and `/health` answered `ok` on 8080
 and 8081. Raw outputs are on the Mac Pro in `~/src/pwl-issue42/bench-results/` and `out/`.
+
+## `--n-cpu-moe` / ubatch re-run (#43)
+
+**Decision: no change. Keep `--n-cpu-moe 14 -ub 2048`.** #15/#16 kept n 14 because n 13 had to
+drop to ub 1024 to fit, which cost TTFT for +2–10% decode. With the SSSE3 vec_dot an expert layer
+on the CPU costs about 2 ms of a decode token instead of about 14, so the decode side of that
+trade is now worth less, and the TTFT cost is unchanged. The other direction, n 15, gains nothing:
+at ub 2048 it is slower in both TTFT and decode, and the larger ubatch it might have paid for
+spills. `deploy/llama-server.env.example` is unchanged, and the live env file was left
+byte-identical (sha256 `873e2729…7cc1`).
+
+All runs used the deployed patched build (`~/src/pwl-deploy/build/llama-patched`) at the deployed
+offload threshold, `GGML_OP_OFFLOAD_MIN_BATCH=40` (#42), pinned like the service
+(`-t 12 -C 0xfff --cpu-strict 1`).
+
+### Near-full-context fit
+
+`LLAMA_SERVER=~/src/pwl-deploy/build/llama-patched/bin/llama-server PROMPT_TOKENS=56000
+bench/phase1/vram-fit.sh`: one 60 845-token cold prefill per config. The script now takes the
+offload threshold from `GGML_OP_OFFLOAD_MIN_BATCH` and defaults to the service's 40; #15 ran it
+at 4. A larger ubatch needs `-b` raised with it (`-b` caps `-ub`).
+
+| config | model + KV + compute (MiB) | peak VRAM | fdinfo gap | prefill t/s | fits |
+|---|--:|--:|--:|--:|---|
+| **n 14, ub 2048 (current)** | 5286 + 1590 + 692 | 7779 | 0 | 103.5 | yes |
+| n 13, ub 1024 | 5691 + 1566 + 411 | 7866 | 0 | 96.7 | yes |
+| n 15, ub 2048 | 4882 + 1590 + 692 | 7360 | 0 | 102.9 | yes |
+| n 15, ub 3072 (`-b 3072`) | 4882 + 1614 + 1111 | 7779 | **1015** | 76.6 | spill |
+| n 15, ub 4096 (`-b 4096`) | 4882 + 1638 + 1445 | 8085 | **945** | – | spill: `ErrorDeviceLost`, server aborted |
+
+- The two configs #15 measured are where they were: n 14 peaked at 7779 MiB (#15: 7766) and
+  n 13 / ub 1024 at 7866 MiB (#15: 7956), at the same prefill speed (#15: 103.7 and 96.8 t/s).
+- **n 15 can't buy a larger ubatch.** Moving a layer's experts to the CPU frees 404 MiB, but
+  each extra 1024 tokens of ubatch costs ~420 MiB of compute buffer plus KV padding, and at
+  61k depth both larger ubatches spill. So n 15 only runs at ub 2048, where it frees VRAM
+  nobody uses.
+
+### Config A/B
+
+`tools/config_ab.py --decode-pass --decode-requests 3` against the server on 8080 (not through
+the live proxy on 8081), with `n14` = the live `LLAMA_ARGS`, `n13ub1024` =
+`--n-cpu-moe 13 -ub 1024`, `n15` = `--n-cpu-moe 15`. Two interleaved rounds per session (n14,
+n13ub1024, n15, then n15, n13ub1024, n14). Cold turn and warm median come from
+`tools/session_report.py` on each capped replay. No arm spilled: `spilled_mib` 0 in all 12, GTT
+growth 594 MiB (Phase 0) and 429 MiB (compaction) in every arm, as in #42.
+
+**Phase 0 session** (20 requests), round 1 / round 2:
+
+| Config | session TTFT | TTFT median | p90 | cold turn | warm median | warm total | decode (3 req.) | peak VRAM |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| **n14** | **190 / 186 s** | 6.3 / 6.4 s | 17.8 / 17.6 s | **55.4 / 55.1 s** | 6.0 / 6.2 s | 128.2 / 124.6 s | 14.81 / 15.06 tok/s | 7699 MiB |
+| n13ub1024 | 198 / 198 s | 6.2 / 6.2 s | 18.5 / 18.5 s | 62.3 / 62.3 s | 6.0 / 6.0 s | 129.2 / 128.9 s | **15.47 / 15.40 tok/s** | 7799 MiB |
+| n15 | 189 / 193 s | 6.6 / 6.4 s | 17.9 / 17.9 s | 55.9 / 56.0 s | 6.3 / 6.1 s | 126.9 / 130.2 s | 14.41 / 14.56 tok/s | 7293 MiB |
+
+**Compaction session** (`compaction-issue33.jsonl`, 24 requests; request 11 is the summary
+request):
+
+| Config | session TTFT | TTFT median | p90 | cold turn | warm median | warm total | summary req. | decode (3 req.) | peak VRAM |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| **n14** | **208 / 208 s** | 5.3 / 5.3 s | 17.3 / 17.3 s | **55.9 / 55.8 s** | 5.2 / 5.2 s | 134.1 / 134.6 s | **17.9 / 17.9 s** | 13.33 / 15.00 tok/s | 7687 MiB |
+| n13ub1024 | 220 / 221 s | 5.2 / 5.2 s | 18.3 / 18.3 s | 62.9 / 63.0 s | 5.1 / 5.1 s | 136.9 / 137.2 s | 20.4 / 20.4 s | **15.65 / 15.64 tok/s** | 7787 MiB |
+| n15 | 213 / 212 s | 5.5 / 5.5 s | 17.6 / 17.6 s | 56.6 / 56.6 s | 5.4 / 5.4 s | 137.7 / 137.4 s | 18.3 / 18.3 s | 13.34 / 13.79 tok/s | 7281 MiB |
+
+Uncapped decode per request (tok/s), round 1 and round 2:
+
+| Session | n14 | n13ub1024 | n15 |
+|---|--:|--:|--:|
+| Phase 0 | 15.61 / 14.81 / 14.72 and 15.76 / 15.06 / 14.89 | 16.35 / 15.47 / 15.45 and 16.29 / 15.40 / 15.38 | 15.20 / 14.41 / 14.37 and 15.20 / 14.56 / 14.47 |
+| compaction | 15.19 / 13.28 / 13.33 and 15.18 / 14.69 / 15.00 | 15.74 / 15.36 / 15.65 and 15.95 / 14.97 / 15.64 | 13.43 / 13.01 / 13.34 and 13.79 / 13.58 / 13.81 |
+
+The compaction session's decode varies more between rounds (n14's round 1 is 1.7 tok/s below its
+round 2), the memory-placement spread #40 and #42 saw too. The Phase 0 rounds agree to 0.25 tok/s,
+so the per-layer numbers below use those.
+
+### Decode gain per layer
+
+| | n 14 → n 13 (one layer to the GPU) | n 14 → n 15 (one layer to the CPU) |
+|---|--:|--:|
+| Phase 1 (#15, scalar vec_dot) | 4.57 → 4.88 tok/s: **+0.31 tok/s, −14 ms a token** | – |
+| now, Phase 0 session | 14.94 → 15.44 tok/s: **+0.50 tok/s, −2.2 ms a token** | 14.94 → 14.49 tok/s: −0.45 tok/s, +2.1 ms a token |
+
+(Means of the two rounds' 3-request medians.) In tok/s a layer is worth a bit more than Phase 1's
+~0.3, because the rate is now 3× higher. In time, which is what a reply waits for, it is worth
+6× less: 2 ms of a ~67 ms token instead of 14 ms of a ~219 ms one, so +3% decode instead of +7%.
+The compaction session agrees on the direction (n13ub1024 +0.6 tok/s over n14's round 2).
+
+### Why nothing changes
+
+- **n 13 / ub 1024 still costs TTFT where it adds up.** Session TTFT +4–6% (Phase 0 186–190 →
+  198 s, compaction 208 → 220–221 s), the cold turn +7 s in both sessions (55 → 62–63 s), the
+  summary request +2.5 s (17.9 → 20.4 s). A 2k-token chunk takes two ubatches, and each streams
+  the CPU experts over PCIe, which the SSSE3 kernel doesn't touch. The warm median gains
+  0.0–0.2 s. Against that, +3% decode saves ~2 s on a 1000-token reply (65 vs 67 s), less than
+  one cold turn loses. It also keeps 90 MiB less headroom at 61k.
+- **n 15 / ub 2048 is slower in both.** Session TTFT −0.5 to +4% on the Phase 0 session and
+  +2% on the compaction session, the cold turn +0.5–0.8 s and the summary request +0.4 s (one
+  more layer of experts streams per ubatch), the warm median up to 0.25 s slower, and decode
+  −3%. The ~420 MiB of peak VRAM it frees would only help a larger ubatch, which spills (above).
+- So the trade-off from #15/#16 holds in the same direction, with less on the decode side. Phase
+  7 (#8) could change it by making the PCIe stream per ubatch cheaper. Re-run this A/B and the
+  fit check then.
+
+### Outage
+
+2026-12-13 PST, the service back up for about 20 s between runs:
+- fit checks 14:30:28–15:03:29 (n 14, n 13 / ub 1024, n 15, n 15 / ub 4096) and 15:03:54–15:17:26
+  (n 15 / ub 3072);
+- A/B, Phase 0 session 15:17:42–15:45:01, compaction session 15:45:21–16:10:12.
+
+About 100 minutes in all. `config_ab.py` restores the env file and restarts the unit at the end
+of each session; sha256 was `873e2729…7cc1` after each and at the end. Afterwards both units
+were active, `/health` answered `ok` on 8080 and 8081, the server ran the patched build with
+`GGML_OP_OFFLOAD_MIN_BATCH=40`, and the journal had the `MXFP4 vec_dot =
+pwl_vec_dot_mxfp4_q8_0` line. Raw outputs are on the Mac Pro in
+`~/src/pwl-issue43/bench-results/` (`vram-fit-43*`, `ab43-*`).
